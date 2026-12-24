@@ -100,17 +100,17 @@ export default function LoginPage() {
 
           <div>
             <label htmlFor="email" className="block text-xs font-medium mb-1">
-              Email Address
+              {mode === "login" ? "Username / Email" : "Email Address"}
             </label>
             <input
               id="email"
-              type="email"
+              type={mode === "login" ? "text" : "email"}
               required
-              autoComplete="email"
+              autoComplete="username"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="input-base w-full"
-              placeholder="admin@contextual.local"
+              placeholder={mode === "login" ? "admin" : "user@example.com"}
             />
           </div>
 

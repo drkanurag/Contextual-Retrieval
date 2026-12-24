@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = Field(default=7, ge=1, le=90)
     password_min_length: int = Field(default=10, ge=8, le=128)
     enable_demo_seed: bool = True
-    demo_admin_email: str = "admin@contextual.local"
-    demo_admin_password: str = "ChangeMe!Admin2026"
+    demo_admin_email: str = "admin"
+    demo_admin_password: str = "admin"
     demo_user_email: str = "analyst@contextual.local"
     demo_user_password: str = "ChangeMe!User2026"
     enable_pii_redaction: bool = False

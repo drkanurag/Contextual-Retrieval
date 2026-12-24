@@ -96,8 +96,8 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev,parsers]"
 ```
 - API Docs: `http://localhost:8000/docs`
 - Health Check: `http://localhost:8000/health/ready`
-- Default local demo users (configured via `.env`):
-  - Admin: `admin@contextual.local` / `ChangeMe!Admin2026`
+- Default local demo users (configured via `.env`, local dev only):
+  - Admin: `admin` / `admin`
   - Analyst: `analyst@contextual.local` / `ChangeMe!User2026`
 
 > Change all default credentials and `SECRET_KEY` before any non-local deployment.
