@@ -1,0 +1,324 @@
+"""End-to-end authorization-scoped retrieval & caching service."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.citations.validator import AssembledSource
+from app.config.settings import get_settings
+from app.core.cache import get_cache
+from app.core.hashing import build_cache_key
+from app.embeddings.providers import get_embedding_provider
+from app.indexing.manager import get_index_manager
+from app.models.entities import (
+    Document,
+    DocumentChunk,
+    DocumentStatus,
+    DocumentVersion,
+    RetrievalCandidate,
+    RetrievalRun,
+    User,
+)
+from app.monitoring.metrics import CACHE_EVENTS_TOTAL, RETRIEVAL_LATENCY_MS, RETRIEVAL_QUERIES_TOTAL
+from app.reranking.reranker import RerankInput, get_reranker, rerank_candidates
+from app.retrieval.hybrid import FusedCandidate, run_hybrid_retrieval
+from app.retrieval.query_processor import ProcessedQuery, process_query
+from app.security.authorization import (
+    get_tenant_permission_version,
+    resolve_authorized_document_ids,
+)
+
+
+@dataclass
+class RetrievalPipelineOutput:
+    retrieval_run_id: str
+    processed_query: ProcessedQuery
+    sources: list[AssembledSource]
+    hits: list[dict[str, Any]]
+    cache_hit: bool
+    used_reranker_fallback: bool
+    latency_ms: float
+    stage_latencies_ms: dict[str, float]
+    total_authorized_documents: int
+
+
+async def execute_retrieval_pipeline(
+    db: AsyncSession,
+    *,
+    user: User,
+    query: str,
+    top_k: int = 10,
+    mode: str = "contextual_hybrid",
+    use_reranker: bool = True,
+    enable_mmr: bool = True,
+    dense_weight: float | None = None,
+    bm25_weight: float | None = None,
+    rrf_k: int | None = None,
+    document_ids: list[str] | None = None,
+    conversation_history: list[str] | None = None,
+) -> RetrievalPipelineOutput:
+    """Execute pre-retrieval authorization, query processing, hybrid search, RRF, and reranking."""
+    cfg = get_settings()
+    t_start = time.perf_counter()
+
+    # 1. Pre-retrieval authorization (NEVER trust body tenant_id; always derive from server user)
+    auth_doc_ids = await resolve_authorized_document_ids(
+        db, user, requested_document_ids=document_ids, ready_only=True
+    )
+    auth_set = set(auth_doc_ids)
+    perm_version = await get_tenant_permission_version(db, user.tenant_id)
+
+    # 2. Query understanding
+    pq = process_query(
+        query,
+        conversation_history=conversation_history,
+        enable_rewriting=cfg.feature_query_rewriting,
+    )
+
+    eff_dw = cfg.retrieval_dense_weight if dense_weight is None else dense_weight
+    eff_bw = cfg.retrieval_bm25_weight if bm25_weight is None else bm25_weight
+    eff_k = cfg.retrieval_rrf_k if rrf_k is None else rrf_k
+
+    # 3. Check permission- and version-aware cache
+    cache = get_cache(cfg.cache_backend, cfg.redis_url, cfg.cache_default_ttl_seconds)
+    embedder = get_embedding_provider(cfg)
+    cache_key = build_cache_key(
+        namespace="ret",
+        tenant_id=user.tenant_id,
+        permission_version=perm_version,
+        index_version=embedder.model_name,
+        prompt_version=cfg.contextualizer_prompt_version,
+        payload={
+            "q": pq.effective_query,
+            "docs": sorted(auth_doc_ids),
+            "top_k": top_k,
+            "mode": mode,
+            "rr": use_reranker,
+            "mmr": enable_mmr,
+            "dw": eff_dw,
+            "bw": eff_bw,
+            "k": eff_k,
+        },
+    )
+    cached_hits = cache.get(cache_key)
+    if cached_hits is not None:
+        CACHE_EVENTS_TOTAL.labels(outcome="hit").inc()
+        elapsed = round((time.perf_counter() - t_start) * 1000.0, 3)
+        run = RetrievalRun(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            query_text=query,
+            normalized_query=pq.effective_query,
+            intent=pq.intent.value,
+            config_json={"mode": mode, "top_k": top_k, "cache_hit": True},
+            latency_ms=elapsed,
+            stage_latencies_json={"cache_ms": elapsed},
+            candidate_count=len(cached_hits),
+            cache_hit=True,
+        )
+        db.add(run)
+        await db.commit()
+        sources = [
+            AssembledSource(
+                source_id=h["source_id"],
+                chunk_id=h["chunk_id"],
+                document_id=h["document_id"],
+                document_version=h["document_version"],
+                title=h["title"],
+                page_number=h["page_number"],
+                section=h["section"],
+                original_text=h["original_text"],
+                source_location=h["source_location"],
+                rerank_score=h.get("rerank_score"),
+                rrf_score=h.get("rrf_score", 0.0),
+                contains_injection_signal=bool(h.get("contains_injection_signal", False)),
+            )
+            for h in cached_hits
+        ]
+        RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()
+        return RetrievalPipelineOutput(
+            retrieval_run_id=run.id,
+            processed_query=pq,
+            sources=sources,
+            hits=cached_hits,
+            cache_hit=True,
+            used_reranker_fallback=False,
+            latency_ms=elapsed,
+            stage_latencies_ms={"cache_ms": elapsed},
+            total_authorized_documents=len(auth_doc_ids),
+        )
+
+    CACHE_EVENTS_TOTAL.labels(outcome="miss").inc()
+    idx_mgr = get_index_manager()
+    await idx_mgr.hydrate_from_db(db)
+
+    # 4. Parallel Dense + BM25 Hybrid Retrieval (auth-scoped)
+    hybrid_res = await run_hybrid_retrieval(
+        processed_query=pq,
+        tenant_id=user.tenant_id,
+        authorized_doc_ids=auth_set,
+        index_manager=idx_mgr,
+        embedding_provider=embedder,
+        top_k=max(top_k, cfg.reranker_top_n if use_reranker else top_k),
+        dense_weight=eff_dw,
+        bm25_weight=eff_bw,
+        rrf_k=eff_k,
+        mode=mode,
+    )
+
+    stage_ms = dict(hybrid_res.stage_latencies_ms)
+    candidates: list[FusedCandidate] = hybrid_res.candidates
+
+    # 5. Hydrate chunk metadata strictly within authorized tenant & active READY versions
+    chunk_rows: dict[str, DocumentChunk] = {}
+    if candidates:
+        cids = [c.chunk_id for c in candidates]
+        stmt = (
+            select(DocumentChunk)
+            .join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                DocumentChunk.chunk_id.in_(cids),
+                DocumentChunk.tenant_id == user.tenant_id,
+                DocumentChunk.document_id.in_(auth_set),
+                Document.is_deleted.is_(False),
+                Document.status == DocumentStatus.READY.value,
+                DocumentVersion.is_active.is_(True),
+            )
+        )
+        for ch in (await db.execute(stmt)).scalars().all():
+            chunk_rows[ch.chunk_id] = ch
+        candidates = [c for c in candidates if c.chunk_id in chunk_rows]
+
+    # 6. Reranking + MMR with timeout fallback
+    used_fallback = False
+    if use_reranker and candidates:
+        reranker = get_reranker(cfg)
+        rr_inputs = [
+            RerankInput(
+                candidate=c,
+                text=(
+                    chunk_rows[c.chunk_id].contextualized_text
+                    if mode.startswith("contextual_")
+                    else chunk_rows[c.chunk_id].original_text
+                ),
+                title=chunk_rows[c.chunk_id].document_title,
+                section=chunk_rows[c.chunk_id].section_heading,
+            )
+            for c in candidates
+        ]
+        candidates, rr_ms, used_fallback = await rerank_candidates(
+            query=pq.effective_query,
+            inputs=rr_inputs,
+            top_k=top_k,
+            reranker=reranker,
+            enable_mmr=enable_mmr,
+            mmr_lambda=cfg.retrieval_mmr_lambda,
+            timeout_seconds=cfg.reranker_timeout_seconds,
+        )
+        stage_ms["rerank_ms"] = rr_ms
+    else:
+        candidates = candidates[:top_k]
+
+    hits: list[dict[str, Any]] = []
+    sources: list[AssembledSource] = []
+    for idx, cand in enumerate(candidates, start=1):
+        ch = chunk_rows[cand.chunk_id]
+        sid = f"S{idx}"
+        hits.append(
+            {
+                "source_id": sid,
+                "chunk_id": ch.chunk_id,
+                "document_id": ch.document_id,
+                "document_version": ch.document_version,
+                "title": ch.document_title,
+                "section": ch.section_heading,
+                "page_number": ch.page_number,
+                "source_location": ch.source_location,
+                "original_text": ch.original_text,
+                "generated_context": ch.generated_context,
+                "dense_rank": cand.dense_rank,
+                "dense_score": cand.dense_score,
+                "bm25_rank": cand.bm25_rank,
+                "bm25_score": cand.bm25_score,
+                "rrf_score": cand.rrf_score,
+                "rerank_score": cand.rerank_score,
+                "final_rank": idx,
+                "matched_terms": cand.matched_terms,
+                "contains_injection_signal": ch.contains_prompt_injection_signal,
+            }
+        )
+        sources.append(
+            AssembledSource(
+                source_id=sid,
+                chunk_id=ch.chunk_id,
+                document_id=ch.document_id,
+                document_version=ch.document_version,
+                title=ch.document_title,
+                page_number=ch.page_number,
+                section=ch.section_heading,
+                original_text=ch.original_text,
+                source_location=ch.source_location,
+                rerank_score=cand.rerank_score,
+                rrf_score=cand.rrf_score,
+                contains_injection_signal=ch.contains_prompt_injection_signal,
+            )
+        )
+
+    elapsed = round((time.perf_counter() - t_start) * 1000.0, 3)
+
+    # Persist authorized retrieval trace
+    run = RetrievalRun(
+        tenant_id=user.tenant_id,
+        user_id=user.id,
+        query_text=query,
+        normalized_query=pq.effective_query,
+        intent=pq.intent.value,
+        config_json={"mode": mode, "top_k": top_k, "use_reranker": use_reranker, "dense_weight": eff_dw, "bm25_weight": eff_bw, "rrf_k": eff_k},
+        latency_ms=elapsed,
+        stage_latencies_json=stage_ms,
+        candidate_count=len(hits),
+        cache_hit=False,
+    )
+    db.add(run)
+    await db.flush()
+    for idx, cand in enumerate(candidates, start=1):
+        ch = chunk_rows[cand.chunk_id]
+        db.add(
+            RetrievalCandidate(
+                retrieval_run_id=run.id,
+                tenant_id=user.tenant_id,
+                chunk_id=ch.chunk_id,
+                document_id=ch.document_id,
+                document_version=ch.document_version,
+                dense_rank=cand.dense_rank,
+                dense_score=cand.dense_score,
+                bm25_rank=cand.bm25_rank,
+                bm25_score=cand.bm25_score,
+                rrf_score=cand.rrf_score,
+                rerank_score=cand.rerank_score,
+                final_rank=idx,
+            )
+        )
+    await db.commit()
+
+    cache.set(cache_key, hits, ttl_seconds=cfg.cache_default_ttl_seconds)
+    RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()
+    RETRIEVAL_LATENCY_MS.labels(mode=mode).observe(elapsed)
+
+    return RetrievalPipelineOutput(
+        retrieval_run_id=run.id,
+        processed_query=pq,
+        sources=sources,
+        hits=hits,
+        cache_hit=False,
+        used_reranker_fallback=used_fallback,
+        latency_ms=elapsed,
+        stage_latencies_ms=stage_ms,
+        total_authorized_documents=len(auth_doc_ids),
+    )

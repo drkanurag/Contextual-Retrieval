@@ -1,0 +1,204 @@
+{
+  "dataset_name": "contextual-retrieval-reference-benchmark",
+  "version": "1.0.0",
+  "split": "test",
+  "description": "Synthetic domain-independent multi-document evaluation corpus covering technical specs, policy/compliance documents, industrial SOPs, financial notes, ambiguous pronoun/section-dependent passages, exact-ID lookups, conflicting evidence, and unanswerable negative queries. Used strictly for reproducible retrieval/citation ablation testing.",
+  "documents": [
+    {
+      "doc_id": "doc_pump_sop",
+      "title": "Centrifugal Pump PUMP-104B Standard Operating Procedure",
+      "content": "# Centrifugal Pump PUMP-104B Standard Operating Procedure\n\n## Scope and Asset Overview\nThis Standard Operating Procedure (SOP-2026-104) governs safe startup, monitoring, and shutdown of primary cooling pump PUMP-104B located in Bay 3 of Plant North.\n\n## Operating Limits\nDuring steady-state operation, discharge pressure must remain between 4.2 bar and 5.8 bar. Bearing temperature must not exceed 85°C. If it exceeds 85°C for more than 120 seconds, trigger emergency cooldown and log alarm ALM-301.\n\n## Vibration Thresholds\nAcceptable axial vibration is below 4.5 mm/s RMS. Readings above 7.1 mm/s require immediate isolation and work order creation referencing SEAL-902.\n\n## Safety Dependencies\nPUMP-104B depends on Valve VLV-210 remaining fully open during startup. Closing VLV-210 prematurely triggers ALM-309 cavitation alert and is mitigated by SOP-2026-108."
+    },
+    {
+      "doc_id": "doc_pump_legacy",
+      "title": "Plant North Cooling System Manual (Legacy 2024)",
+      "content": "# Plant North Cooling System Manual (Legacy 2024)\n\n## Pump Maintenance Guidance\nFor primary cooling pump PUMP-104B, the legacy 2024 manual recommended a maximum bearing temperature of 95°C prior to automatic trip. Annual seal inspections were scheduled every 12 months.\n\n## Valve Checks\nOperators must verify manual bypass valve VLV-210 is cracked 25% before priming the suction header."
+    },
+    {
+      "doc_id": "doc_sec_policy",
+      "title": "Enterprise Access Control & Zero-Trust Policy POL-SEC-09",
+      "content": "# Enterprise Access Control & Zero-Trust Policy POL-SEC-09\n\n## Pre-Retrieval Authorization\nAll Retrieval-Augmented Generation (RAG) platforms must enforce Role-Based Access Control (RBAC) and tenant isolation prior to vector or lexical candidate retrieval. Prompt-only access filtering is strictly prohibited.\n\n## Encryption and Key Rotation\nData at rest must use AES-256 encryption. API signing keys and TLS certificates must rotate every 90 days. Production JWT tokens expire after 60 minutes.\n\n## Audit Retention\nImmutable security audit logs must be retained for 365 days in tamper-evident storage and must exclude raw secret values."
+    },
+    {
+      "doc_id": "doc_dr_runbook",
+      "title": "Platform Disaster Recovery Runbook DR-2026",
+      "content": "# Platform Disaster Recovery Runbook DR-2026\n\n## Recovery Objectives\nThe target Recovery Point Objective (RPO) for PostgreSQL primary databases is 15 minutes using continuous WAL archiving. The target Recovery Time Objective (RTO) is 60 minutes.\n\n## Backup Verification\nAutomated nightly snapshots must generate SHA-256 checksum manifests. Quarterly isolated restoration drills are required to validate RPO and RTO compliance; unverified targets must not be claimed as achieved.\n\n## Vector Index Rebuilding\nIf the vector or BM25 inverted index becomes corrupted, rebuild deterministically from active document_chunks and embeddings tables using the administrative reindex pipeline."
+    },
+    {
+      "doc_id": "doc_fin_q3",
+      "title": "Apex Robotics Q3 2026 Financial Summary",
+      "content": "# Apex Robotics Q3 2026 Financial Summary\n\n## Revenue Performance\nTotal quarterly revenue reached USD 42.8 million in Q3 2026, representing an 18.4% year-over-year increase driven by recurring software licenses.\n\n## Operating Margin\nGross margin improved to 71.2% compared with 66.5% in Q3 2025. Research and Development (R&D) expenditure totaled USD 9.1 million.\n\n## Liquidity Notes\nIt held USD 54.0 million in cash and short-term equivalents at quarter end, with zero long-term debt obligations."
+    },
+    {
+      "doc_id": "doc_fin_q2",
+      "title": "Apex Robotics Q2 2026 Financial Summary",
+      "content": "# Apex Robotics Q2 2026 Financial Summary\n\n## Revenue Performance\nTotal quarterly revenue reached USD 38.6 million in Q2 2026. Gross margin stood at 69.8%.\n\n## Operating Highlights\nResearch and Development (R&D) spending totaled USD 8.4 million. Cash reserves ended the quarter at USD 51.2 million."
+    },
+    {
+      "doc_id": "doc_api_spec",
+      "title": "Contextual Retrieval REST API Specification RFC-12",
+      "content": "# Contextual Retrieval REST API Specification RFC-12\n\n## Query Endpoints\nClients submit natural-language questions to POST /api/v1/query or streaming SSE requests to POST /api/v1/query/stream. The top_k parameter accepts integer values from 1 to 100.\n\n## Error Handling\nAuthentication failures return HTTP 401. Cross-tenant or forbidden document access returns HTTP 403. Rate-limited callers receive HTTP 429.\n\n## Citation Schema\nEvery factual claim must reference an authorized source_id (e.g., S1, S2) bound to document_id, document_version, page_number, and original_excerpt."
+    },
+    {
+      "doc_id": "doc_eval_guide",
+      "title": "IR Evaluation Methodology Guide EVAL-04",
+      "content": "# IR Evaluation Methodology Guide EVAL-04\n\n## Core Metrics\nRetrieval benchmarks must report Precision@K, Recall@K, Hit Rate@K, Mean Reciprocal Rank (MRR), NDCG@K, and Mean Average Precision (MAP) on identical held-out splits.\n\n## Rank Fusion Defaults\nReciprocal Rank Fusion (RRF) uses smoothing constant k=60 by default. Weighted fusion combines dense and BM25 rankings without mixing raw incompatible score scales.\n\n## Leakage Prevention\nDevelopment and held-out test sets must remain strictly separated; near-duplicate documents or queries across splits invalidate comparisons."
+    },
+    {
+      "doc_id": "doc_turbine_inc",
+      "title": "Incident Report INC-8841 Turbine Seal Failure",
+      "content": "# Incident Report INC-8841 Turbine Seal Failure\n\n## Executive Summary\nOn 2026-08-14, auxiliary steam turbine TRB-202 experienced a mechanical seal failure following three hours of chattering alarm ALM-512.\n\n## Root Cause Investigation\nPost-incident inspection revealed lubrication oil viscosity degradation after an overdue filter replacement missed by 45 days. Corrective action WO-4490 mandated oil sampling every 30 days.\n\n## Follow-Up Requirement\nTRB-202 remains under enhanced vibration monitoring until SEAL-902 retrofit completion."
+    },
+    {
+      "doc_id": "doc_data_gov",
+      "title": "Data Governance & Retention Standard DG-07",
+      "content": "# Data Governance & Retention Standard DG-07\n\n## Document Deletion Propagation\nWhen an authorized user deletes a document, the deletion must cascade to chunks, embeddings, contextual metadata, BM25 inverted indexes, knowledge graph edges, object storage blobs, and tenant caches.\n\n## PII Controls\nPersonally Identifiable Information (PII) detection checks emails, phone numbers, and SSN-like patterns during ingestion when enabled."
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "q01",
+      "query": "What is the maximum bearing temperature limit in the SOP and which alarm triggers after 120 seconds?",
+      "relevant_doc_ids": ["doc_pump_sop"],
+      "category": "pronoun_contextual",
+      "difficulty": "medium",
+      "answerable": true
+    },
+    {
+      "query_id": "q02",
+      "query": "ALM-309 cavitation alert mitigation procedure",
+      "relevant_doc_ids": ["doc_pump_sop"],
+      "category": "exact_id",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q03",
+      "query": "Compare bearing temperature limits between the current PUMP-104B SOP and the legacy 2024 manual",
+      "relevant_doc_ids": ["doc_pump_sop", "doc_pump_legacy"],
+      "category": "conflict_comparison",
+      "difficulty": "hard",
+      "answerable": true
+    },
+    {
+      "query_id": "q04",
+      "query": "How much cash and short-term equivalents did Apex Robotics hold at Q3 2026 quarter end?",
+      "relevant_doc_ids": ["doc_fin_q3"],
+      "category": "pronoun_contextual",
+      "difficulty": "medium",
+      "answerable": true
+    },
+    {
+      "query_id": "q05",
+      "query": "Compare Q2 2026 and Q3 2026 quarterly revenue for Apex Robotics",
+      "relevant_doc_ids": ["doc_fin_q2", "doc_fin_q3"],
+      "category": "comparison",
+      "difficulty": "medium",
+      "answerable": true
+    },
+    {
+      "query_id": "q06",
+      "query": "When must RBAC and tenant isolation be enforced in RAG retrieval?",
+      "relevant_doc_ids": ["doc_sec_policy"],
+      "category": "policy",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q07",
+      "query": "What is the target RPO and RTO in disaster recovery runbook DR-2026?",
+      "relevant_doc_ids": ["doc_dr_runbook"],
+      "category": "exact_id",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q08",
+      "query": "Which HTTP status code is returned for cross-tenant forbidden access in RFC-12?",
+      "relevant_doc_ids": ["doc_api_spec"],
+      "category": "exact_id",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q09",
+      "query": "What default smoothing constant k is used by Reciprocal Rank Fusion in EVAL-04?",
+      "relevant_doc_ids": ["doc_eval_guide"],
+      "category": "technical",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q10",
+      "query": "What caused incident INC-8841 on turbine TRB-202 and what work order fixed it?",
+      "relevant_doc_ids": ["doc_turbine_inc"],
+      "category": "exact_id",
+      "difficulty": "medium",
+      "answerable": true
+    },
+    {
+      "query_id": "q11",
+      "query": "Where must document deletion propagate under DG-07?",
+      "relevant_doc_ids": ["doc_data_gov"],
+      "category": "governance",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q12",
+      "query": "How long are immutable security audit logs retained under POL-SEC-09?",
+      "relevant_doc_ids": ["doc_sec_policy"],
+      "category": "policy",
+      "difficulty": "easy",
+      "answerable": true
+    },
+    {
+      "query_id": "q13",
+      "query": "What is SEAL-902 referenced for across the plant records?",
+      "relevant_doc_ids": ["doc_pump_sop", "doc_turbine_inc"],
+      "category": "multi_doc",
+      "difficulty": "hard",
+      "answerable": true
+    },
+    {
+      "query_id": "q14",
+      "query": "How should the vector or BM25 index be recovered after corruption?",
+      "relevant_doc_ids": ["doc_dr_runbook"],
+      "category": "technical",
+      "difficulty": "medium",
+      "answerable": true
+    },
+    {
+      "query_id": "q15",
+      "query": "What is the rotation schedule for API signing keys and JWT expiration?",
+      "relevant_doc_ids": ["doc_sec_policy"],
+      "category": "policy",
+      "difficulty": "medium",
+      "answerable": true
+    },
+    {
+      "query_id": "q16",
+      "query": "What was the exact Mars rover landing altitude during mission Ares-9?",
+      "relevant_doc_ids": [],
+      "category": "unanswerable",
+      "difficulty": "easy",
+      "answerable": false
+    },
+    {
+      "query_id": "q17",
+      "query": "Who won the 2027 World Chess Championship in Zurich?",
+      "relevant_doc_ids": [],
+      "category": "unanswerable",
+      "difficulty": "easy",
+      "answerable": false
+    },
+    {
+      "query_id": "q18",
+      "query": "What is the pharmaceutical dosage guideline for ibuprofen in pediatric patients?",
+      "relevant_doc_ids": [],
+      "category": "unanswerable",
+      "difficulty": "medium",
+      "answerable": false
+    }
+  ]
+}

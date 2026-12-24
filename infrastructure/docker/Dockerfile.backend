@@ -1,0 +1,28 @@
+FROM python:3.13-slim AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# Install minimal runtime packages
+COPY backend/pyproject.toml backend/pyproject.toml
+COPY backend/app backend/app
+COPY backend/alembic.ini backend/alembic.ini
+COPY backend/migrations backend/migrations
+COPY research/evaluation_datasets research/evaluation_datasets
+
+RUN pip install --upgrade pip && pip install "./backend[parsers]" \
+    && useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/data/object_storage && chown -R appuser:appuser /app
+
+USER appuser
+WORKDIR /app/backend
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')" || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

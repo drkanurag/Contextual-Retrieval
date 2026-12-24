@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "contextual_retrieval_backend"
+    metrics_path: "/metrics"
+    bearer_token: "SET_ADMIN_TOKEN_OR_INTERNAL_SCRAPE_KEY"
+    static_configs:
+      - targets: ["backend:8000"]

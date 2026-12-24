@@ -1,0 +1,176 @@
+{
+  "top_k": 5,
+  "corpus_doc_count": 10,
+  "total_chunks_indexed": 28,
+  "index_build_time_ms": 268.71,
+  "eval_query_count": 18,
+  "answerable_query_count": 15,
+  "unanswerable_query_count": 3,
+  "models": {
+    "embedding": "local-hashed-ngram-v1",
+    "contextualizer": "local-extractive-v1",
+    "reranker": "local-lexical-semantic-reranker-v1",
+    "generator": "local-grounded-synthesizer-v1"
+  },
+  "disclosure": "Measured using zero-API deterministic local providers (local-hashed-ngram-v1, local-extractive-v1, local-lexical-semantic-reranker-v1) on the project's bundled evaluation dataset. Neural models (e.g., BGE-M3, Voyage Context, BGE Reranker) are expected to differ significantly on deep semantic paraphrase tasks.",
+  "experiments": [
+    {
+      "code": "A",
+      "label": "Traditional Dense RAG",
+      "mode": "dense",
+      "use_reranker": false,
+      "precision_at_k": 0.2267,
+      "recall_at_k": 0.9667,
+      "hit_rate_at_k": 1.0,
+      "mrr": 0.8833,
+      "mrr_ci95": [
+        0.7667,
+        0.9667
+      ],
+      "ndcg_at_k": 0.8966,
+      "map": 0.8667,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 5.261,
+      "latency_p95_ms": 9.021,
+      "latency_p99_ms": 16.603
+    },
+    {
+      "code": "B",
+      "label": "Standard BM25",
+      "mode": "bm25",
+      "use_reranker": false,
+      "precision_at_k": 0.24,
+      "recall_at_k": 1.0,
+      "hit_rate_at_k": 1.0,
+      "mrr": 1.0,
+      "mrr_ci95": [
+        1.0,
+        1.0
+      ],
+      "ndcg_at_k": 1.0,
+      "map": 1.0,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 1.875,
+      "latency_p95_ms": 2.406,
+      "latency_p99_ms": 2.673
+    },
+    {
+      "code": "C",
+      "label": "Traditional Hybrid (RRF)",
+      "mode": "hybrid",
+      "use_reranker": false,
+      "precision_at_k": 0.24,
+      "recall_at_k": 1.0,
+      "hit_rate_at_k": 1.0,
+      "mrr": 0.9556,
+      "mrr_ci95": [
+        0.8667,
+        1.0
+      ],
+      "ndcg_at_k": 0.9613,
+      "map": 0.9444,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 6.516,
+      "latency_p95_ms": 6.874,
+      "latency_p99_ms": 6.928
+    },
+    {
+      "code": "D",
+      "label": "Contextual Embeddings",
+      "mode": "contextual_dense",
+      "use_reranker": false,
+      "precision_at_k": 0.2267,
+      "recall_at_k": 0.9667,
+      "hit_rate_at_k": 1.0,
+      "mrr": 0.8833,
+      "mrr_ci95": [
+        0.7667,
+        0.9667
+      ],
+      "ndcg_at_k": 0.8966,
+      "map": 0.8667,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 5.064,
+      "latency_p95_ms": 5.429,
+      "latency_p99_ms": 5.58
+    },
+    {
+      "code": "E",
+      "label": "Contextual BM25",
+      "mode": "contextual_bm25",
+      "use_reranker": false,
+      "precision_at_k": 0.24,
+      "recall_at_k": 1.0,
+      "hit_rate_at_k": 1.0,
+      "mrr": 1.0,
+      "mrr_ci95": [
+        1.0,
+        1.0
+      ],
+      "ndcg_at_k": 1.0,
+      "map": 1.0,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 1.693,
+      "latency_p95_ms": 2.146,
+      "latency_p99_ms": 2.226
+    },
+    {
+      "code": "F",
+      "label": "Contextual Hybrid (RRF)",
+      "mode": "contextual_hybrid",
+      "use_reranker": false,
+      "precision_at_k": 0.24,
+      "recall_at_k": 1.0,
+      "hit_rate_at_k": 1.0,
+      "mrr": 0.9556,
+      "mrr_ci95": [
+        0.8667,
+        1.0
+      ],
+      "ndcg_at_k": 0.9613,
+      "map": 0.9444,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 6.364,
+      "latency_p95_ms": 6.718,
+      "latency_p99_ms": 7.168
+    },
+    {
+      "code": "G",
+      "label": "Contextual Hybrid + Rerank",
+      "mode": "contextual_hybrid",
+      "use_reranker": true,
+      "precision_at_k": 0.24,
+      "recall_at_k": 1.0,
+      "hit_rate_at_k": 1.0,
+      "mrr": 1.0,
+      "mrr_ci95": [
+        1.0,
+        1.0
+      ],
+      "ndcg_at_k": 1.0,
+      "map": 1.0,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": 1.0,
+      "latency_p50_ms": 15.921,
+      "latency_p95_ms": 18.07,
+      "latency_p99_ms": 18.601
+    }
+  ],
+  "failure_cases": [],
+  "timestamp_utc": "2026-12-24T20:06:24.499670+00:00",
+  "dataset_name": "contextual-retrieval-reference-benchmark",
+  "dataset_version": "1.0.0"
+}
