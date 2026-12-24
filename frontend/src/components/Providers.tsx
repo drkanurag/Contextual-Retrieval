@@ -1,22 +1,28 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TokenResponse, UserSummary } from "@/lib/types";
-import { clearAuthSession, getStoredToken, getStoredUser, setAuthSession } from "@/lib/api";
+import {
+  apiFetch,
+  clearAuthSession,
+  getStoredToken,
+  setAuthSession,
+  setUnauthorizedHandler,
+} from "@/lib/api";
 
 interface AuthContextValue {
   user: UserSummary | null;
   ready: boolean;
   login: (session: TokenResponse) => void;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue>({
   user: null,
   ready: false,
   login: () => {},
-  logout: () => {},
+  logout: async () => {},
 });
 
 export const useAuth = () => useContext(AuthContext);
@@ -46,28 +52,54 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
 
+  const clearSessionState = useCallback(() => {
+    clearAuthSession();
+    setUser(null);
+    queryClient.cancelQueries();
+    queryClient.clear();
+  }, [queryClient]);
+
   useEffect(() => {
-    const token = getStoredToken();
-    const storedUser = getStoredUser();
-    if (token && storedUser) setUser(storedUser);
+    setUnauthorizedHandler(clearSessionState);
+    return () => setUnauthorizedHandler(null);
+  }, [clearSessionState]);
+
+  useEffect(() => {
     const savedTheme = window.localStorage.getItem("ctx_theme");
     const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
     const active = savedTheme === "dark" || (!savedTheme && prefersDark) ? "dark" : "light";
     setTheme(active);
     document.documentElement.classList.toggle("dark", active === "dark");
-    setReady(true);
-  }, []);
 
-  const login = (session: TokenResponse) => {
-    setAuthSession(session);
-    setUser(session.user);
-  };
+    // Validate stored session against server before trusting identity
+    const token = getStoredToken();
+    if (!token) {
+      setReady(true);
+      return;
+    }
+    apiFetch<UserSummary>("/auth/me")
+      .then((serverUser) => setUser(serverUser))
+      .catch(() => clearSessionState())
+      .finally(() => setReady(true));
+  }, [clearSessionState]);
 
-  const logout = () => {
-    clearAuthSession();
-    setUser(null);
-    queryClient.clear();
-  };
+  const login = useCallback(
+    (session: TokenResponse) => {
+      queryClient.clear();
+      setAuthSession(session);
+      setUser(session.user);
+    },
+    [queryClient]
+  );
+
+  const logout = useCallback(async () => {
+    try {
+      await apiFetch("/auth/logout", { method: "POST" });
+    } catch {
+      // Clear client state regardless
+    }
+    clearSessionState();
+  }, [clearSessionState]);
 
   const toggleTheme = () => {
     setTheme((prev) => {

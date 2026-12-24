@@ -1,9 +1,10 @@
-"""Contextual & Standard BM25Okapi inverted index with exact-identifier preservation."""
+"""Contextual & Standard BM25Okapi inverted index with O(1) incremental stats."""
 
 from __future__ import annotations
 
 import math
 import re
+import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
@@ -29,7 +30,6 @@ def tokenize_bm25(
     stopwords: frozenset[str] = _DEFAULT_STOPWORDS,
     expand_synonyms: bool = False,
 ) -> list[str]:
-    """Tokenize preserving equipment IDs, codes, versions, and technical symbols."""
     tokens: list[str] = []
     for match in _LEX_TOKEN_RE.findall(text):
         low = match.lower()
@@ -37,7 +37,6 @@ def tokenize_bm25(
         if not is_identifier and low in stopwords:
             continue
         tokens.append(low)
-        # Also index sub-parts of hyphen/underscore codes (e.g. PUMP-104B -> pump, 104b)
         if "-" in low or "_" in low:
             for part in re.split(r"[-_]", low):
                 if part and part not in stopwords:
@@ -59,48 +58,54 @@ class BM25Hit:
 
 
 class BM25InvertedIndex:
-    """In-memory BM25Okapi inverted index supporting auth-scoped search and phrase boost."""
+    """Thread-safe BM25Okapi inverted index with incremental O(1) avgdl maintenance."""
 
     def __init__(self, k1: float = 1.5, b: float = 0.75) -> None:
         self.k1 = k1
         self.b = b
+        self._lock = threading.RLock()
         self._postings: dict[str, dict[str, int]] = defaultdict(dict)
         self._doc_lengths: dict[str, int] = {}
         self._doc_texts_lower: dict[str, str] = {}
-        self._doc_meta: dict[str, tuple[str, str]] = {}  # chunk_id -> (tenant_id, document_id)
-        self._avgdl: float = 0.0
+        self._doc_meta: dict[str, tuple[str, str]] = {}
+        self._total_tokens: int = 0
 
     def __len__(self) -> int:
-        return len(self._doc_lengths)
+        with self._lock:
+            return len(self._doc_lengths)
+
+    @property
+    def _avgdl(self) -> float:
+        n = len(self._doc_lengths)
+        return (self._total_tokens / n) if n else 0.0
 
     def clear(self) -> None:
-        self._postings.clear()
-        self._doc_lengths.clear()
-        self._doc_texts_lower.clear()
-        self._doc_meta.clear()
-        self._avgdl = 0.0
-
-    def _recalc_avgdl(self) -> None:
-        if not self._doc_lengths:
-            self._avgdl = 0.0
-        else:
-            self._avgdl = sum(self._doc_lengths.values()) / len(self._doc_lengths)
+        with self._lock:
+            self._postings.clear()
+            self._doc_lengths.clear()
+            self._doc_texts_lower.clear()
+            self._doc_meta.clear()
+            self._total_tokens = 0
 
     def add_chunk(self, chunk_id: str, text: str, *, tenant_id: str, document_id: str) -> None:
-        if chunk_id in self._doc_lengths:
-            self.remove_chunk(chunk_id)
         tokens = tokenize_bm25(text, expand_synonyms=False)
-        self._doc_lengths[chunk_id] = max(1, len(tokens))
-        self._doc_texts_lower[chunk_id] = text.lower()
-        self._doc_meta[chunk_id] = (tenant_id, document_id)
+        dl = max(1, len(tokens))
         tf_map = Counter(tokens)
-        for term, tf in tf_map.items():
-            self._postings[term][chunk_id] = tf
-        self._recalc_avgdl()
+        with self._lock:
+            if chunk_id in self._doc_lengths:
+                self._remove_chunk_unlocked(chunk_id)
+            self._doc_lengths[chunk_id] = dl
+            self._total_tokens += dl
+            self._doc_texts_lower[chunk_id] = text.lower()
+            self._doc_meta[chunk_id] = (tenant_id, document_id)
+            for term, tf in tf_map.items():
+                self._postings[term][chunk_id] = tf
 
-    def remove_chunk(self, chunk_id: str) -> None:
-        if chunk_id not in self._doc_lengths:
+    def _remove_chunk_unlocked(self, chunk_id: str) -> None:
+        old_dl = self._doc_lengths.pop(chunk_id, None)
+        if old_dl is None:
             return
+        self._total_tokens = max(0, self._total_tokens - old_dl)
         text_lower = self._doc_texts_lower.pop(chunk_id, "")
         for term in set(tokenize_bm25(text_lower)):
             posting = self._postings.get(term)
@@ -108,15 +113,18 @@ class BM25InvertedIndex:
                 del posting[chunk_id]
                 if not posting:
                     del self._postings[term]
-        self._doc_lengths.pop(chunk_id, None)
         self._doc_meta.pop(chunk_id, None)
-        self._recalc_avgdl()
+
+    def remove_chunk(self, chunk_id: str) -> None:
+        with self._lock:
+            self._remove_chunk_unlocked(chunk_id)
 
     def remove_document(self, tenant_id: str, document_id: str) -> int:
-        to_remove = [cid for cid, meta in self._doc_meta.items() if meta == (tenant_id, document_id)]
-        for cid in to_remove:
-            self.remove_chunk(cid)
-        return len(to_remove)
+        with self._lock:
+            to_remove = [cid for cid, meta in self._doc_meta.items() if meta == (tenant_id, document_id)]
+            for cid in to_remove:
+                self._remove_chunk_unlocked(cid)
+            return len(to_remove)
 
     def search(
         self,
@@ -127,41 +135,41 @@ class BM25InvertedIndex:
         top_k: int = 20,
         phrase_boost: float = 1.25,
     ) -> list[BM25Hit]:
-        """Execute authorization-scoped BM25Okapi scoring over permitted chunks only."""
-        if not authorized_doc_ids or not self._doc_lengths:
+        if not authorized_doc_ids:
             return []
-
         q_tokens = tokenize_bm25(query, expand_synonyms=True)
         if not q_tokens:
             return []
-
-        n_docs = len(self._doc_lengths)
-        avgdl = max(self._avgdl, 1.0)
-        scores: dict[str, float] = defaultdict(float)
-        matched: dict[str, set[str]] = defaultdict(set)
-        q_lower = query.strip().lower()
         unique_q = list(dict.fromkeys(q_tokens))
+        q_lower = query.strip().lower()
 
-        for term in unique_q:
-            posting = self._postings.get(term)
-            if not posting:
-                continue
-            df = len(posting)
-            idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
-            for cid, tf in posting.items():
-                meta = self._doc_meta.get(cid)
-                if meta is None or meta[0] != tenant_id or meta[1] not in authorized_doc_ids:
+        with self._lock:
+            n_docs = len(self._doc_lengths)
+            if n_docs == 0:
+                return []
+            avgdl = max(self._avgdl, 1.0)
+            scores: dict[str, float] = defaultdict(float)
+            matched: dict[str, set[str]] = defaultdict(set)
+
+            for term in unique_q:
+                posting = self._postings.get(term)
+                if not posting:
                     continue
-                dl = self._doc_lengths[cid]
-                denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / avgdl))
-                scores[cid] += idf * ((tf * (self.k1 + 1.0)) / max(denom, 1e-9))
-                matched[cid].add(term)
+                df = len(posting)
+                idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
+                for cid, tf in posting.items():
+                    meta = self._doc_meta.get(cid)
+                    if meta is None or meta[0] != tenant_id or meta[1] not in authorized_doc_ids:
+                        continue
+                    dl = self._doc_lengths[cid]
+                    denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / avgdl))
+                    scores[cid] += idf * ((tf * (self.k1 + 1.0)) / max(denom, 1e-9))
+                    matched[cid].add(term)
 
-        # Phrase match boost for multi-word exact queries
-        if len(q_lower) >= 6 and " " in q_lower:
-            for cid in list(scores.keys()):
-                if q_lower in self._doc_texts_lower.get(cid, ""):
-                    scores[cid] *= phrase_boost
+            if len(q_lower) >= 6 and " " in q_lower:
+                for cid in list(scores.keys()):
+                    if q_lower in self._doc_texts_lower.get(cid, ""):
+                        scores[cid] *= phrase_boost
 
         ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:top_k]
         return [

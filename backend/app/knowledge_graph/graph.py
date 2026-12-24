@@ -1,4 +1,4 @@
-"""Optional tenant-isolated Knowledge Graph extraction & BFS/DFS multi-hop traversal."""
+"""Optional tenant-isolated, active-revision-aware Knowledge Graph."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities import KGEntity, KGRelation
+from app.models.entities import Document, DocumentStatus, KGEntity, KGRelation
 
 _CODE_RE = re.compile(r"\b(?:[A-Z]{2,6}[-_]\d{1,6}[A-Z0-9-]*|[A-Z]{2,6}\d{2,6})\b")
 _REL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -21,7 +21,6 @@ _REL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 def extract_entities_and_relations(text: str) -> tuple[list[tuple[str, str]], list[tuple[str, str, str, str]]]:
-    """Deterministically extract source-grounded entity codes & explicit relation triples."""
     entities: list[tuple[str, str]] = []
     seen_e: set[str] = set()
     for code in _CODE_RE.findall(text):
@@ -56,10 +55,11 @@ async def index_chunk_into_kg(
     *,
     tenant_id: str,
     document_id: str,
+    document_version: int = 1,
     chunk_id: str,
     original_text: str,
 ) -> tuple[int, int]:
-    """Persist extracted entities and source-grounded unverified relations into the tenant KG."""
+    """Persist version-scoped extracted entities and source-grounded unverified relations."""
     entities, relations = extract_entities_and_relations(original_text)
     if not entities and not relations:
         return 0, 0
@@ -91,7 +91,12 @@ async def index_chunk_into_kg(
         ent_map[norm] = existing
 
     rel_count = 0
+    seen_rel: set[tuple[str, str, str]] = set()
     for src_name, rel_type, dst_name, excerpt in relations:
+        key = (src_name.lower(), rel_type, dst_name.lower())
+        if key in seen_rel:
+            continue
+        seen_rel.add(key)
         src_e = ent_map.get(src_name.lower())
         dst_e = ent_map.get(dst_name.lower())
         if src_e and dst_e:
@@ -102,14 +107,29 @@ async def index_chunk_into_kg(
                     target_entity_id=dst_e.id,
                     relation_type=rel_type,
                     document_id=document_id,
+                    document_version=document_version,
                     chunk_id=chunk_id,
                     evidence_excerpt=excerpt,
-                    verified=False,  # Automatically extracted relations stay unverified until human review
+                    verified=False,
                 )
             )
             rel_count += 1
     await db.flush()
     return len(ent_map), rel_count
+
+
+async def remove_stale_kg_versions(
+    db: AsyncSession, *, tenant_id: str, document_id: str, active_version: int
+) -> None:
+    """Purge historical KG relations belonging to superseded revisions of a document."""
+    await db.execute(
+        delete(KGRelation).where(
+            KGRelation.tenant_id == tenant_id,
+            KGRelation.document_id == document_id,
+            KGRelation.document_version != active_version,
+        )
+    )
+    await db.flush()
 
 
 async def remove_document_from_kg(db: AsyncSession, *, tenant_id: str, document_id: str) -> None:
@@ -136,22 +156,27 @@ async def get_authorized_subgraph(
     max_hops: int = 2,
     limit: int = 80,
 ) -> dict[str, Any]:
-    """Return tenant- and permission-scoped KG subgraph with optional BFS traversal."""
+    """Return tenant-, permission-, and active-revision-scoped KG subgraph with BFS traversal."""
     if not authorized_doc_ids:
         return {"nodes": [], "edges": [], "note": "No authorized documents available for graph traversal."}
 
+    # Join Document to guarantee ONLY active READY revision relations are exposed
     rels = (
         await db.execute(
-            select(KGRelation).where(
+            select(KGRelation)
+            .join(Document, KGRelation.document_id == Document.id)
+            .where(
                 KGRelation.tenant_id == tenant_id,
                 KGRelation.document_id.in_(authorized_doc_ids),
+                Document.is_deleted.is_(False),
+                Document.status == DocumentStatus.READY.value,
+                KGRelation.document_version == Document.active_version,
             )
         )
     ).scalars().all()
 
     ents = (await db.execute(select(KGEntity).where(KGEntity.tenant_id == tenant_id))).scalars().all()
     ent_by_id = {e.id: e for e in ents if set(e.source_document_ids or []) & authorized_doc_ids}
-
     filtered_rels = [r for r in rels if r.source_entity_id in ent_by_id and r.target_entity_id in ent_by_id]
 
     if seed_entity:
@@ -193,6 +218,7 @@ async def get_authorized_subgraph(
             "target": r.target_entity_id,
             "relation_type": r.relation_type,
             "document_id": r.document_id,
+            "document_version": r.document_version,
             "chunk_id": r.chunk_id,
             "evidence_excerpt": r.evidence_excerpt,
             "verified": r.verified,
@@ -200,4 +226,8 @@ async def get_authorized_subgraph(
         for r in filtered_rels
         if r.source_entity_id in node_ids and r.target_entity_id in node_ids
     ][: limit * 2]
-    return {"nodes": nodes, "edges": edges, "note": "Automatically extracted relations are flagged verified=false pending human review."}
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "note": "Extracted relations reflect active READY document revisions only; verified=false pending human review.",
+    }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import subprocess
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -183,13 +184,19 @@ async def run_ablation_benchmark(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
         )
-        for ch in drafts:
+        for i, ch in enumerate(drafts):
+            neighbor = (
+                (drafts[i - 1].original_text[-400:] if i > 0 else "")
+                + "\n"
+                + (drafts[i + 1].original_text[:400] if i + 1 < len(drafts) else "")
+            )
             ctx_json, _, _ = await contextualizer.contextualize(
                 document_title=ch.document_title,
                 document_excerpt=parsed.full_text[:6000],
                 section_heading=ch.section_heading,
                 page_number=ch.page_number,
                 chunk_text=ch.original_text,
+                neighbor_context=neighbor,
             )
             ctx_text = build_contextualized_text(ctx_json.contextual_summary, ch.original_text)
             std_vec = embedder.embed_documents([ch.original_text])[0]
@@ -375,8 +382,15 @@ async def run_ablation_benchmark(
             }
         )
 
+    def _git_sha() -> str:
+        try:
+            return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+        except Exception:
+            return "unknown"
+
     return {
         "top_k": top_k,
+        "git_commit": _git_sha(),
         "corpus_doc_count": len(corpus),
         "total_chunks_indexed": len(chunk_lookup),
         "index_build_time_ms": index_time_ms,

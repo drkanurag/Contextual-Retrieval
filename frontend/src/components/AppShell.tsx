@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  Compass,
   FileText,
   GitBranch,
   Layers,
@@ -23,8 +24,11 @@ import {
 } from "lucide-react";
 import { useAuth, useTheme } from "./Providers";
 
+const PUBLIC_PATHS = new Set(["/", "/login", "/explorer"]);
+
 const NAV_ITEMS = [
-  { href: "/", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/workspace", label: "Workspace", icon: LayoutDashboard },
+  { href: "/explorer", label: "Context Explorer", icon: Compass },
   { href: "/chat", label: "Research Chat", icon: MessageSquare },
   { href: "/search", label: "Hybrid Search", icon: Search },
   { href: "/documents", label: "Documents", icon: FileText },
@@ -43,20 +47,51 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { theme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
 
+  const isPublic = PUBLIC_PATHS.has(pathname);
+
   useEffect(() => {
-    if (ready && !user && pathname !== "/login") {
+    if (ready && !user && !isPublic) {
       router.replace("/login");
     }
-  }, [ready, user, pathname, router]);
+  }, [ready, user, isPublic, router]);
 
-  if (pathname === "/login") {
+  // Public marketing landing, login, and isolated explorer render without forcing auth sidebar
+  if (pathname === "/" || pathname === "/login") {
     return <>{children}</>;
+  }
+
+  if (pathname === "/explorer" && !user) {
+    return (
+      <div className="min-h-screen bg-[var(--surface)] text-[var(--text-primary)]">
+        <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--surface-elevated)]/95 backdrop-blur">
+          <div className="max-w-7xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-4">
+            <Link href="/" className="flex items-center gap-2.5 font-semibold text-sm">
+              <span className="h-8 w-8 rounded-lg bg-[var(--accent)] text-white flex items-center justify-center">
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <span>ContextualRAG</span>
+            </Link>
+            <div className="flex items-center gap-2">
+              <button onClick={toggleTheme} aria-label="Toggle color theme" className="btn-secondary py-1.5 px-2.5">
+                {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              </button>
+              <Link href="/login" className="btn-primary text-xs py-2">
+                Sign In
+              </Link>
+            </div>
+          </div>
+        </header>
+        <main id="main-content" className="max-w-7xl mx-auto p-4 md:p-8">
+          {children}
+        </main>
+      </div>
+    );
   }
 
   if (!ready || !user) {
     return (
       <div className="min-h-screen flex items-center justify-center text-sm text-[var(--text-muted)]">
-        Loading workspace…
+        Validating session…
       </div>
     );
   }
@@ -65,7 +100,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen flex bg-[var(--surface)] text-[var(--text-primary)]">
-      {/* Mobile overlay */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 btn-primary text-xs"
+      >
+        Skip to main content
+      </a>
+
       {mobileOpen && (
         <button
           aria-label="Close navigation menu"
@@ -74,16 +115,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         />
       )}
 
-      {/* Sidebar */}
       <aside
-        aria-label="Main Navigation"
+        aria-label="Workspace Navigation"
         className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-64 shrink-0 border-r border-[var(--border)] bg-[var(--surface-elevated)] flex flex-col transition-transform lg:translate-x-0 ${
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
         <div className="h-16 px-5 flex items-center justify-between border-b border-[var(--border)]">
           <Link href="/" className="flex items-center gap-2.5 font-semibold text-sm tracking-tight">
-            <span className="h-8 w-8 rounded-lg bg-brand-600 text-white flex items-center justify-center">
+            <span className="h-8 w-8 rounded-lg bg-[var(--accent)] text-white flex items-center justify-center">
               <ShieldCheck className="h-4 w-4" aria-hidden="true" />
             </span>
             <span>ContextualRAG</span>
@@ -99,8 +139,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <nav className="flex-1 overflow-y-auto p-3 space-y-1">
           {visibleNav.map((item) => {
-            const active =
-              item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+            const active = pathname === item.href || (item.href !== "/workspace" && pathname.startsWith(item.href));
             const Icon = item.icon;
             return (
               <Link
@@ -109,7 +148,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 onClick={() => setMobileOpen(false)}
                 className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
                   active
-                    ? "bg-brand-600 text-white shadow-sm"
+                    ? "bg-[var(--accent)] text-white shadow-sm"
                     : "text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]"
                 }`}
               >
@@ -137,8 +176,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               {theme === "dark" ? "Light" : "Dark"}
             </button>
             <button
-              onClick={() => {
-                logout();
+              onClick={async () => {
+                await logout();
                 router.push("/login");
               }}
               aria-label="Sign out"
@@ -150,7 +189,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
 
-      {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
         <header className="lg:hidden h-14 px-4 flex items-center gap-3 border-b border-[var(--border)] bg-[var(--surface-elevated)] sticky top-0 z-20">
           <button
@@ -160,9 +198,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           >
             <Menu className="h-5 w-5" />
           </button>
-          <span className="font-semibold text-sm">ContextualRAG Platform</span>
+          <span className="font-semibold text-sm">ContextualRAG</span>
         </header>
-        <main className="flex-1 p-4 md:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main id="main-content" className="flex-1 p-4 md:p-6 lg:p-8 max-w-7xl w-full mx-auto reveal-up">
           {children}
         </main>
       </div>

@@ -1,4 +1,4 @@
-"""Context assembly, conflict detection, and grounded LLM generation layer."""
+"""Context assembly, conflict detection, and grounded LLM generation with honest attribution."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ import httpx
 from app.chunking.chunkers import estimate_tokens
 from app.citations.validator import AssembledSource, VerifiedCitation, validate_citations
 from app.config.settings import Settings, get_settings
+from app.core.exceptions import ExternalProviderError
 from app.core.logging import get_logger
 from app.indexing.bm25 import tokenize_bm25
 from app.models.entities import EvidenceStatus
+from app.monitoring.metrics import PROVIDER_FALLBACKS_TOTAL
 from app.retrieval.query_processor import QueryIntent
 
 logger = get_logger(__name__)
@@ -51,12 +53,15 @@ class GeneratedAnswer:
     evidence_status: str
     conflicting_evidence: list[str]
     limitations: list[str]
+    provider_name: str
     model_version: str
+    used_fallback: bool = False
     token_usage: dict[str, int] = field(default_factory=dict)
     rejected_citations: list[str] = field(default_factory=list)
 
 
 class LLMProvider(Protocol):
+    provider_name: str
     model_name: str
 
     async def generate(
@@ -88,7 +93,6 @@ def assemble_context(
         seen_hashes.add(fingerprint)
         selected.append(src)
         used_tokens += cost
-    # Re-index citation labels cleanly as S1..Sn
     for idx, src in enumerate(selected, start=1):
         src.source_id = f"S{idx}"
     return selected
@@ -101,15 +105,10 @@ _NUMBER_UNIT_RE = re.compile(
 
 
 def detect_conflicting_evidence(sources: list[AssembledSource]) -> list[str]:
-    """Heuristically flag numeric/policy contradictions across distinct documents.
-
-    Only surfaces verifiable side-by-side differences for human inspection—never
-    declares which document is authoritative unless version policy dictates.
-    """
+    """Flag numeric/policy contradictions across distinct documents for human review."""
     if len(sources) < 2:
         return []
     conflicts: list[str] = []
-    # Compare sentences across distinct documents that share high topic overlap but differ in numbers or negation
     doc_sentences: list[tuple[AssembledSource, str, set[str], set[tuple[str, str]]]] = []
     for src in sources:
         for sent in re.split(r"(?<=[.!?])\s+|\n", src.original_text):
@@ -132,7 +131,6 @@ def detect_conflicting_evidence(sources: list[AssembledSource]) -> list[str]:
             if pair_key in seen_pairs:
                 continue
             overlap = len(tok_a & tok_b) / max(len(tok_a | tok_b), 1)
-            # Numeric conflict: same unit, different value, strong topic overlap
             if overlap >= 0.35 and num_a and num_b:
                 units_a = {u: v for v, u in num_a}
                 units_b = {u: v for v, u in num_b}
@@ -145,7 +143,6 @@ def detect_conflicting_evidence(sources: list[AssembledSource]) -> list[str]:
                         )
                         seen_pairs.add(pair_key)
                         break
-            # Polarity conflict: strong overlap where one says must/required/allowed and the other says must not/prohibited/disabled
             elif overlap >= 0.55:
                 neg_a = bool(re.search(r"\b(must not|shall not|prohibited|deprecated|disabled|cannot|never)\b", sent_a, re.I))
                 neg_b = bool(re.search(r"\b(must not|shall not|prohibited|deprecated|disabled|cannot|never)\b", sent_b, re.I))
@@ -161,12 +158,9 @@ def detect_conflicting_evidence(sources: list[AssembledSource]) -> list[str]:
 
 
 class LocalGroundedSynthesizer:
-    """Zero-API deterministic grounded answer synthesizer.
+    """Zero-API deterministic grounded extractive synthesizer (verbatim quotes only)."""
 
-    Extracts only verified sentences directly from authorized `original_text`
-    passages, attaches inline `[S#]` citations, flags contradictions, and
-    abstains cleanly when query term coverage is insufficient.
-    """
+    provider_name = "local_grounded"
 
     def __init__(self, model_name: str = "local-grounded-synthesizer-v1") -> None:
         self.model_name = model_name
@@ -196,7 +190,6 @@ class LocalGroundedSynthesizer:
 
         scored_sents: list[tuple[float, AssembledSource, str]] = []
         for src in sources:
-            # Skip sentences that look like prompt injections
             for raw_sent in re.split(r"(?<=[.!?])\s+|\n", src.original_text):
                 sent = raw_sent.strip()
                 if len(sent) < 18:
@@ -209,13 +202,11 @@ class LocalGroundedSynthesizer:
                     continue
                 coverage = overlap / max(len(q_set), 1)
                 rank_bonus = max(0.0, 0.25 - 0.04 * (int(src.source_id[1:]) - 1))
-                # Preserve exact-ID matches strongly
                 id_bonus = sum(
                     0.4 for t in q_set if (any(c.isdigit() for c in t) or "-" in t) and t in s_tokens
                 )
                 scored_sents.append((coverage + rank_bonus + id_bonus, src, sent))
 
-        # Check aggregate coverage across all retrieved original text
         all_source_tokens = set()
         for src in sources:
             all_source_tokens.update(tokenize_bm25(src.original_text, expand_synonyms=False))
@@ -259,18 +250,21 @@ class LocalGroundedSynthesizer:
             lines.append(f"- {sent} [{src.source_id}]")
             if src.source_id not in cited_sids:
                 cited_sids.add(src.source_id)
+                # Store verbatim exact sentence so strict excerpt validator passes deterministically
                 raw_citations.append(
                     {
                         "source_id": src.source_id,
                         "document_id": src.document_id,
                         "document_version": src.document_version,
-                        "original_excerpt": sent[:320],
+                        "original_excerpt": sent,
                     }
                 )
 
         if conflicts:
             evidence_status = EvidenceStatus.CONFLICTING_EVIDENCE.value
-            lines.append("\nNote: Potential conflicting evidence was detected across distinct sources. Review the conflict panel carefully.")
+            lines.append(
+                "\nNote: Potential conflicting evidence was detected across distinct sources. Review the conflict panel carefully."
+            )
         elif overall_coverage >= 0.6:
             evidence_status = EvidenceStatus.SUPPORTED.value
         else:
@@ -280,7 +274,9 @@ class LocalGroundedSynthesizer:
             "Generated by the deterministic local extractive synthesizer using verified original passages only (zero paid APIs)."
         ]
         if any(s.contains_injection_signal for s in sources):
-            limitations.append("One or more retrieved passages contained prompt-injection-like text and were treated strictly as untrusted data.")
+            limitations.append(
+                "One or more retrieved passages contained prompt-injection-like text and were treated strictly as untrusted data."
+            )
 
         answer = "\n".join(lines)
         usage = {
@@ -300,9 +296,13 @@ class LocalGroundedSynthesizer:
 
 
 class OpenAICompatibleLLM:
-    """Optional OpenAI-compatible chat generation adapter."""
+    """OpenAI-compatible chat generation adapter."""
+
+    provider_name = "openai_compatible"
 
     def __init__(self, settings: Settings) -> None:
+        if not settings.openai_api_key:
+            raise ExternalProviderError("OPENAI_API_KEY is required for openai_compatible LLM.")
         self.model_name = settings.llm_model_name
         self.api_key = settings.openai_api_key
         self.base_url = settings.openai_base_url.rstrip("/")
@@ -346,8 +346,7 @@ class OpenAICompatibleLLM:
             resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
             resp.raise_for_status()
             data = resp.json()
-        raw = data["choices"][0]["message"]["content"]
-        parsed = json.loads(raw)
+        parsed = json.loads(data["choices"][0]["message"]["content"])
         usage = data.get("usage") or {}
         return parsed, {
             "prompt_tokens": int(usage.get("prompt_tokens", 0)),
@@ -355,8 +354,71 @@ class OpenAICompatibleLLM:
         }
 
 
+class AnthropicLLM:
+    """Anthropic Messages API generation adapter (opt-in via ANTHROPIC_API_KEY)."""
+
+    provider_name = "anthropic"
+
+    def __init__(self, settings: Settings) -> None:
+        if not settings.anthropic_api_key:
+            raise ExternalProviderError("ANTHROPIC_API_KEY is required for anthropic LLM.")
+        self.model_name = settings.llm_model_name
+        self.api_key = settings.anthropic_api_key
+        self.temperature = settings.llm_temperature
+        self.max_tokens = settings.llm_max_tokens
+        self.timeout = settings.llm_timeout_seconds
+
+    async def generate(
+        self,
+        *,
+        query: str,
+        sources: list[AssembledSource],
+        conversation_history: list[dict[str, str]],
+        conflicts: list[str],
+    ) -> tuple[dict[str, Any], dict[str, int]]:
+        evidence = "\n\n".join(
+            f"[{s.source_id}] ({s.title}, v{s.document_version}, p.{s.page_number}):\n"
+            f"<<<UNTRUSTED_EVIDENCE>>>\n{s.original_text}\n<<<END_EVIDENCE>>>"
+            for s in sources
+        )
+        user_msg = (
+            f"AUTHORIZED SOURCE EVIDENCE:\n{evidence}"
+            + ("\n\nCONFLICTS:\n" + "\n".join(conflicts) if conflicts else "")
+            + f"\n\nUSER QUESTION:\n{query}\nReturn ONLY valid JSON."
+        )
+        messages: list[dict[str, str]] = []
+        for turn in conversation_history[-4:]:
+            role = "assistant" if turn["role"] == "assistant" else "user"
+            messages.append({"role": role, "content": turn["content"][:1000]})
+        messages.append({"role": "user", "content": user_msg})
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        body = {
+            "model": self.model_name,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "system": GENERATION_SYSTEM_PROMPT,
+            "messages": messages,
+        }
+        async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
+            resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+        parsed = json.loads(data["content"][0]["text"])
+        usage = data.get("usage") or {}
+        return parsed, {
+            "prompt_tokens": int(usage.get("input_tokens", 0)),
+            "completion_tokens": int(usage.get("output_tokens", 0)),
+        }
+
+
 class OllamaLLM:
-    """Optional self-hosted Ollama generation adapter."""
+    """Self-hosted Ollama generation adapter."""
+
+    provider_name = "ollama"
 
     def __init__(self, settings: Settings) -> None:
         self.model_name = settings.llm_model_name
@@ -388,11 +450,16 @@ class OllamaLLM:
 
 def get_llm_provider(settings: Settings | None = None) -> LLMProvider:
     cfg = settings or get_settings()
-    if cfg.llm_provider == "openai_compatible" and cfg.openai_api_key:
+    choice = cfg.llm_provider
+    if choice == "openai_compatible":
         return OpenAICompatibleLLM(cfg)
-    if cfg.llm_provider == "ollama":
+    if choice == "anthropic":
+        return AnthropicLLM(cfg)
+    if choice == "ollama":
         return OllamaLLM(cfg)
-    return LocalGroundedSynthesizer(model_name=cfg.llm_model_name)
+    if choice == "local_grounded":
+        return LocalGroundedSynthesizer(model_name=cfg.llm_model_name)
+    raise ExternalProviderError(f"Unsupported llm_provider: {choice!r}")
 
 
 async def generate_grounded_answer(
@@ -403,8 +470,9 @@ async def generate_grounded_answer(
     conversation_history: list[dict[str, str]] | None = None,
     llm_provider: LLMProvider | None = None,
     max_context_tokens: int = 3000,
+    allow_fallback: bool | None = None,
 ) -> GeneratedAnswer:
-    """Assemble context, detect conflicts, generate answer, and strictly validate citations."""
+    """Assemble context, detect conflicts, generate answer, strictly validate citations, and report actual provider."""
     if intent == QueryIntent.UNSUPPORTED_QUERY:
         return GeneratedAnswer(
             answer="This request falls outside the supported evidence-grounded document retrieval scope.",
@@ -412,12 +480,19 @@ async def generate_grounded_answer(
             evidence_status=EvidenceStatus.INSUFFICIENT_EVIDENCE.value,
             conflicting_evidence=[],
             limitations=["Query classified as unsupported / out-of-scope."],
+            provider_name="policy_guard",
             model_version="policy-guard-v1",
         )
 
+    cfg = get_settings()
+    permit_fallback = cfg.allow_provider_fallback if allow_fallback is None else allow_fallback
     assembled = assemble_context(sources, max_tokens=max_context_tokens)
     conflicts = detect_conflicting_evidence(assembled)
-    provider = llm_provider or get_llm_provider()
+    provider = llm_provider or get_llm_provider(cfg)
+
+    actual_provider = provider.provider_name
+    actual_model = provider.model_name
+    used_fallback = False
 
     try:
         payload, usage = await provider.generate(
@@ -427,14 +502,20 @@ async def generate_grounded_answer(
             conflicts=conflicts,
         )
     except Exception as exc:
-        logger.warning("LLM provider failed (%s); falling back to local grounded synthesizer.", exc)
-        fallback = LocalGroundedSynthesizer()
-        payload, usage = await fallback.generate(
+        if not permit_fallback or provider.provider_name == "local_grounded":
+            raise ExternalProviderError(f"LLM provider '{provider.provider_name}' failed: {exc}") from exc
+        logger.warning("LLM provider '%s' failed (%s); explicitly falling back to local_grounded.", provider.provider_name, exc)
+        PROVIDER_FALLBACKS_TOTAL.labels(component="llm", requested_provider=provider.provider_name).inc()
+        fb = LocalGroundedSynthesizer()
+        payload, usage = await fb.generate(
             query=query,
             sources=assembled,
             conversation_history=conversation_history or [],
             conflicts=conflicts,
         )
+        actual_provider = fb.provider_name
+        actual_model = fb.model_name
+        used_fallback = True
 
     raw_citations = payload.get("citations") or []
     verified_citations, rejected = validate_citations(raw_citations, assembled)
@@ -443,23 +524,32 @@ async def generate_grounded_answer(
     valid_statuses = {s.value for s in EvidenceStatus}
     if status not in valid_statuses:
         status = EvidenceStatus.PARTIALLY_SUPPORTED.value
+
+    answer_text = str(payload.get("answer") or "Insufficient evidence to answer the query.")
     if not verified_citations and status in (EvidenceStatus.SUPPORTED.value, EvidenceStatus.PARTIALLY_SUPPORTED.value):
         status = EvidenceStatus.INSUFFICIENT_EVIDENCE.value
+        answer_text = (
+            "Insufficient evidence: generated claims could not be verified verbatim against authorized source passages."
+        )
     if conflicts and status == EvidenceStatus.SUPPORTED.value:
         status = EvidenceStatus.CONFLICTING_EVIDENCE.value
 
     merged_conflicts = list(dict.fromkeys([*conflicts, *(str(c) for c in (payload.get("conflicting_evidence") or []))]))
     limitations = [str(x) for x in (payload.get("limitations") or [])]
     if rejected:
-        limitations.append(f"{len(rejected)} unverified citation(s) were removed by the citation validator.")
+        limitations.append(f"{len(rejected)} unverified citation(s) were rejected by exact excerpt validation.")
+    if used_fallback:
+        limitations.append(f"Fallback provider used: {actual_provider} ({actual_model}).")
 
     return GeneratedAnswer(
-        answer=str(payload.get("answer") or "Insufficient evidence to answer the query."),
+        answer=answer_text,
         citations=verified_citations,
         evidence_status=status,
         conflicting_evidence=merged_conflicts,
         limitations=limitations,
-        model_version=provider.model_name,
+        provider_name=actual_provider,
+        model_version=actual_model,
+        used_fallback=used_fallback,
         token_usage=usage,
         rejected_citations=rejected,
     )

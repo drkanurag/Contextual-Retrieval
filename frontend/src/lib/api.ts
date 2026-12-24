@@ -1,10 +1,18 @@
 import type { QueryResponse, TokenResponse, UserSummary } from "./types";
 
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000/api/v1";
+// Same-origin production API route proxied by Next.js rewrites or reverse proxy.
+// Browsers never call hardcoded localhost:8000 in hosted deployments.
+export const API_BASE = "/api/v1";
 
 const TOKEN_KEY = "ctx_ret_access_token";
 const USER_KEY = "ctx_ret_user";
+
+type UnauthorizedListener = () => void;
+let unauthorizedListener: UnauthorizedListener | null = null;
+
+export function setUnauthorizedHandler(fn: UnauthorizedListener | null): void {
+  unauthorizedListener = fn;
+}
 
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -64,6 +72,7 @@ export async function apiFetch<T>(
   }
 
   const res = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
     ...options,
     headers,
   });
@@ -78,13 +87,46 @@ export async function apiFetch<T>(
     } catch {
       // keep fallback
     }
-    if (res.status === 401 && typeof window !== "undefined" && !path.includes("/auth/login")) {
+    if (res.status === 401 && !path.includes("/auth/login") && !path.includes("/auth/register")) {
       clearAuthSession();
+      unauthorizedListener?.();
     }
     throw new ApiError(msg, res.status, code);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
+}
+
+export interface StreamEventCallbacks {
+  onStage?: (stage: { stage: string; label: string }) => void;
+  onMeta?: (meta: {
+    conversation_id: string;
+    intent: string;
+    authorized_documents: number;
+    candidate_count: number;
+  }) => void;
+  onFinal?: (payload: QueryResponse) => void;
+  onError?: (message: string) => void;
+}
+
+export function parseSseFrames(chunkBuffer: string): { frames: Array<Record<string, unknown>>; rest: string } {
+  const normalized = chunkBuffer.replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  const rest = blocks.pop() ?? "";
+  const frames: Array<Record<string, unknown>> = [];
+  for (const block of blocks) {
+    const dataLines = block
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim());
+    if (dataLines.length === 0) continue;
+    try {
+      frames.push(JSON.parse(dataLines.join("\n")) as Record<string, unknown>);
+    } catch {
+      // Skip malformed partial frame
+    }
+  }
+  return { frames, rest };
 }
 
 export async function streamQuery(
@@ -95,16 +137,13 @@ export async function streamQuery(
     mode?: string;
     use_reranker?: boolean;
   },
-  callbacks: {
-    onMeta?: (meta: { conversation_id: string; intent: string; evidence_status: string }) => void;
-    onToken?: (text: string) => void;
-    onFinal?: (payload: QueryResponse) => void;
-  },
+  callbacks: StreamEventCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
   const token = getStoredToken();
   const res = await fetch(`${API_BASE}/query/stream`, {
     method: "POST",
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -113,6 +152,11 @@ export async function streamQuery(
     signal,
   });
 
+  if (res.status === 401) {
+    clearAuthSession();
+    unauthorizedListener?.();
+    throw new ApiError("Session expired. Please sign in again.", 401, "auth_required");
+  }
   if (!res.ok || !res.body) {
     throw new ApiError(`Streaming query failed (${res.status})`, res.status);
   }
@@ -120,20 +164,31 @@ export async function streamQuery(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let receivedTerminal = false;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() ?? "";
-    for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith("data: ")) continue;
-      const evt = JSON.parse(line.slice(6));
-      if (evt.type === "meta") callbacks.onMeta?.(evt);
-      else if (evt.type === "token") callbacks.onToken?.(evt.content);
-      else if (evt.type === "final") callbacks.onFinal?.(evt.payload);
+    const { frames, rest } = parseSseFrames(buffer);
+    buffer = rest;
+    for (const evt of frames) {
+      const t = evt.type;
+      if (t === "stage") {
+        callbacks.onStage?.({ stage: String(evt.stage), label: String(evt.label || evt.stage) });
+      } else if (t === "meta") {
+        callbacks.onMeta?.(evt as never);
+      } else if (t === "final") {
+        receivedTerminal = true;
+        callbacks.onFinal?.(evt.payload as QueryResponse);
+      } else if (t === "error") {
+        receivedTerminal = true;
+        callbacks.onError?.(String(evt.error || "Query execution failed."));
+      }
     }
+  }
+
+  if (!receivedTerminal && !signal?.aborted) {
+    callbacks.onError?.("Connection closed before receiving a final validated answer.");
   }
 }

@@ -1,8 +1,7 @@
-"""Versioned REST API routes for the Contextual Retrieval AI Platform (`/api/v1`)."""
+"""Versioned REST & real-stage SSE API routes (`/api/v1`)."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import mimetypes
 import time
@@ -18,6 +17,7 @@ from fastapi import (
     Form,
     Header,
     Query,
+    Request,
     Response,
     UploadFile,
 )
@@ -26,9 +26,11 @@ from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, require_admin
+from app.chunking.chunkers import chunk_document
 from app.config.settings import get_settings
+from app.contextualization.engine import LocalExtractiveContextualizer, build_contextualized_text
 from app.core.cache import get_cache
-from app.core.database import check_db_health, get_db
+from app.core.database import check_db_health, get_db, set_tenant_context
 from app.core.exceptions import (
     AuthenticationError,
     AuthorizationError,
@@ -38,9 +40,10 @@ from app.core.exceptions import (
     ValidationAppError,
 )
 from app.core.hashing import sha256_bytes
+from app.embeddings.providers import LocalHashedEmbeddingProvider, get_embedding_provider
 from app.evaluation.metrics import CorpusDoc, EvalItem, run_ablation_benchmark
-from app.generation.engine import generate_grounded_answer
-from app.indexing.manager import get_index_manager
+from app.generation.engine import generate_grounded_answer, get_llm_provider
+from app.indexing.manager import IndexManager, get_index_manager
 from app.knowledge_graph.graph import get_authorized_subgraph, remove_document_from_kg
 from app.models.entities import (
     AuditLog,
@@ -69,6 +72,10 @@ from app.monitoring.metrics import (
     PERMISSION_DENIALS_TOTAL,
     render_prometheus_metrics,
 )
+from app.parsing.parsers import parse_document
+from app.reranking.reranker import LocalCrossScorerReranker, RerankInput, rerank_candidates
+from app.retrieval.hybrid import run_hybrid_retrieval
+from app.retrieval.query_processor import process_query
 from app.schemas.api import (
     ChunkSummary,
     CitationResponse,
@@ -96,10 +103,17 @@ from app.security.audit import record_audit_event
 from app.security.auth import create_access_token, hash_password, verify_password
 from app.security.authorization import (
     bump_tenant_permission_version,
+    can_cancel_ingestion_job,
+    can_delete_document,
+    can_manage_document_permissions,
+    can_read_document,
+    can_submit_feedback,
+    can_view_conversation,
+    can_view_ingestion_job,
+    can_write_document,
     can_write_documents,
-    is_admin,
+    filter_and_redact_historical_message,
     resolve_authorized_document_ids,
-    user_can_read_document,
 )
 from app.security.guards import validate_upload_file
 from app.services.retrieval_service import execute_retrieval_pipeline
@@ -109,6 +123,40 @@ from app.workers.ingestion_worker import process_ingestion_job
 
 api_router = APIRouter()
 health_router = APIRouter()
+
+_DEMO_CORPUS_PATH_CANDIDATES = [
+    Path(__file__).resolve().parents[3] / "research" / "evaluation_datasets" / "benchmark_corpus.json",
+    Path("/app/research/evaluation_datasets/benchmark_corpus.json"),
+]
+
+
+def _find_benchmark_corpus_path() -> Path | None:
+    for p in _DEMO_CORPUS_PATH_CANDIDATES:
+        if p.exists():
+            return p
+    return None
+
+
+async def read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read upload in 1 MB chunks, rejecting oversized payloads before buffering all memory."""
+    total = 0
+    parts: list[bytes] = []
+    while True:
+        block = await upload.read(1024 * 1024)
+        if not block:
+            break
+        total += len(block)
+        if total > max_bytes:
+            raise ValidationAppError(
+                f"Uploaded file exceeds limit of {max_bytes // (1024 * 1024)} MB.",
+                code="file_too_large",
+            )
+        parts.append(block)
+    return b"".join(parts)
+
+
+def _sse_event(event_type: str, payload: dict[str, Any]) -> str:
+    return "data: " + json.dumps({"type": event_type, **payload}, default=str) + "\n\n"
 
 
 def _to_user_summary(user: User) -> UserSummary:
@@ -165,6 +213,19 @@ def _to_job_summary(job: IngestionJob) -> JobSummary:
     )
 
 
+def _set_auth_cookie(response: Response, token: str) -> None:
+    cfg = get_settings()
+    response.set_cookie(
+        key="access_token",
+        value=token,
+        httponly=True,
+        secure=cfg.cookie_secure,
+        samesite=cfg.cookie_samesite,
+        max_age=cfg.access_token_expire_minutes * 60,
+        path="/",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Health & Metrics
 # ---------------------------------------------------------------------------
@@ -177,31 +238,220 @@ async def health_live() -> dict[str, str]:
 
 @health_router.get("/health/ready", tags=["Health"])
 async def health_ready(response: Response) -> dict[str, Any]:
+    cfg = get_settings()
     db_ok, db_msg = await check_db_health()
+    emb_ok, emb_msg = True, f"{cfg.embedding_provider}:{cfg.embedding_model_name}"
+    llm_ok, llm_msg = True, f"{cfg.llm_provider}:{cfg.llm_model_name}"
+    try:
+        get_embedding_provider(cfg)
+    except Exception as exc:
+        emb_ok, emb_msg = False, str(exc)
+    try:
+        get_llm_provider(cfg)
+    except Exception as exc:
+        llm_ok, llm_msg = False, str(exc)
+
     idx_stats = get_index_manager().stats()
-    ready = db_ok
+    ready = db_ok and emb_ok and llm_ok
     if not ready:
         response.status_code = 503
     return {
         "status": "ready" if ready else "degraded",
         "database": {"ok": db_ok, "detail": db_msg},
+        "embedding_provider": {"ok": emb_ok, "detail": emb_msg},
+        "generation_provider": {"ok": llm_ok, "detail": llm_msg},
         "indexes": idx_stats,
+        "optional_features": {
+            "knowledge_graph": cfg.feature_knowledge_graph,
+            "structured_sql_retrieval": cfg.feature_structured_sql_retrieval,
+            "multimodal_ocr": cfg.feature_multimodal_ocr,
+        },
     }
 
 
 @health_router.get("/metrics", tags=["Monitoring"])
-async def prometheus_metrics(_admin: User = Depends(require_admin)) -> Response:
-    body, content_type = render_prometheus_metrics()
-    return Response(content=body, media_type=content_type)
+async def prometheus_metrics(request: Request) -> Response:
+    cfg = get_settings()
+    auth_header = request.headers.get("Authorization", "")
+    if cfg.metrics_scrape_token and auth_header == f"Bearer {cfg.metrics_scrape_token}":
+        body, content_type = render_prometheus_metrics()
+        return Response(content=body, media_type=content_type)
+    # Fallback: accept valid admin JWT
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.cookies.get("access_token")
+    if token:
+        from app.security.auth import decode_access_token
+
+        payload = decode_access_token(token)
+        if payload.get("role") == RoleName.ADMIN.value:
+            body, content_type = render_prometheus_metrics()
+            return Response(content=body, media_type=content_type)
+        raise AuthorizationError("Administrator role or metrics scrape token required.")
+    raise AuthenticationError("Valid metrics scrape token or admin JWT required on /metrics.")
 
 
 # ---------------------------------------------------------------------------
-# Authentication
+# Public Isolated Read-Only Investor Demonstration Endpoints
+# ---------------------------------------------------------------------------
+
+
+@api_router.get("/demo/overview", tags=["Public Demo"])
+async def public_demo_overview() -> dict[str, Any]:
+    """Return clearly labeled synthetic benchmark report & sample queries (zero private data)."""
+    cfg = get_settings()
+    if not cfg.enable_investor_demo:
+        raise UnsupportedFeatureError("Public investor demo is disabled.")
+    report_path = Path(__file__).resolve().parents[3] / "research" / "benchmarks" / "latest_benchmark_results.json"
+    if not report_path.exists():
+        report_path = Path("/app/research/benchmarks/latest_benchmark_results.json")
+    benchmark = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
+
+    corpus_path = _find_benchmark_corpus_path()
+    sample_docs: list[dict[str, str]] = []
+    if corpus_path:
+        raw = json.loads(corpus_path.read_text(encoding="utf-8"))
+        sample_docs = [{"doc_id": d["doc_id"], "title": d["title"]} for d in raw["documents"][:6]]
+
+    return {
+        "synthetic": True,
+        "label": "Synthetic reference dataset for architecture demonstration only (zero private workspace data).",
+        "sample_documents": sample_docs,
+        "sample_queries": [
+            "What is the maximum bearing temperature limit in the SOP and which alarm triggers after 120 seconds?",
+            "How much cash and short-term equivalents did Apex Robotics hold at Q3 2026 quarter end?",
+            "Compare bearing temperature limits between the current PUMP-104B SOP and the legacy 2024 manual",
+            "ALM-309 cavitation alert mitigation procedure",
+        ],
+        "latest_benchmark": benchmark,
+    }
+
+
+@api_router.post("/demo/compare", tags=["Public Demo"])
+async def public_demo_compare(payload: SearchRequest) -> dict[str, Any]:
+    """Run live side-by-side Traditional vs Contextual Retrieval on the isolated synthetic corpus."""
+    cfg = get_settings()
+    if not cfg.enable_investor_demo:
+        raise UnsupportedFeatureError("Public investor demo is disabled.")
+    corpus_path = _find_benchmark_corpus_path()
+    if not corpus_path:
+        raise NotFoundError("Demo synthetic corpus is not available.")
+
+    raw = json.loads(corpus_path.read_text(encoding="utf-8"))
+    embedder = LocalHashedEmbeddingProvider()
+    contextualizer = LocalExtractiveContextualizer()
+    reranker = LocalCrossScorerReranker()
+    idx_mgr = IndexManager()
+    tenant_id = "public-demo-isolated"
+    authorized_docs = {d["doc_id"] for d in raw["documents"]}
+    chunk_meta: dict[str, dict[str, Any]] = {}
+
+    for d in raw["documents"]:
+        parsed = parse_document(filename=f"{d['doc_id']}.md", extension=".md", content=d["content"].encode("utf-8"), title=d["title"])
+        drafts = chunk_document(
+            parsed=parsed,
+            document_id=d["doc_id"],
+            document_version=1,
+            tenant_id=tenant_id,
+            source_id=d["doc_id"],
+            strategy="structure_aware",
+            chunk_size=380,
+            chunk_overlap=48,
+        )
+        for i, ch in enumerate(drafts):
+            neighbor = (drafts[i - 1].original_text[-400:] if i > 0 else "") + "\n" + (drafts[i + 1].original_text[:400] if i + 1 < len(drafts) else "")
+            ctx_json, _, _ = await contextualizer.contextualize(
+                document_title=ch.document_title,
+                document_excerpt=parsed.full_text[:4000],
+                section_heading=ch.section_heading,
+                page_number=ch.page_number,
+                chunk_text=ch.original_text,
+                neighbor_context=neighbor,
+            )
+            ctx_text = build_contextualized_text(ctx_json.contextual_summary, ch.original_text)
+            sv = embedder.embed_documents([ch.original_text])[0]
+            cv = embedder.embed_documents([ctx_text])[0]
+            idx_mgr.index_chunk(
+                chunk_id=ch.chunk_id,
+                tenant_id=tenant_id,
+                document_id=d["doc_id"],
+                original_text=ch.original_text,
+                contextualized_text=ctx_text,
+                model_version=embedder.model_name,
+                standard_vector=sv,
+                contextual_vector=cv,
+            )
+            chunk_meta[ch.chunk_id] = {
+                "document_id": d["doc_id"],
+                "title": d["title"],
+                "section": ch.section_heading,
+                "page_number": ch.page_number,
+                "original_text": ch.original_text,
+                "generated_context": ctx_json.contextual_summary,
+                "contextualized_text": ctx_text,
+            }
+
+    pq = process_query(payload.query)
+    trad = await run_hybrid_retrieval(
+        processed_query=pq,
+        tenant_id=tenant_id,
+        authorized_doc_ids=authorized_docs,
+        index_manager=idx_mgr,
+        embedding_provider=embedder,
+        top_k=min(payload.top_k, 5),
+        mode="hybrid",
+    )
+    ctx = await run_hybrid_retrieval(
+        processed_query=pq,
+        tenant_id=tenant_id,
+        authorized_doc_ids=authorized_docs,
+        index_manager=idx_mgr,
+        embedding_provider=embedder,
+        top_k=min(payload.top_k, 8),
+        mode="contextual_hybrid",
+    )
+    rr_inputs = [
+        RerankInput(candidate=c, text=chunk_meta[c.chunk_id]["contextualized_text"], title=chunk_meta[c.chunk_id]["title"], section=chunk_meta[c.chunk_id]["section"])
+        for c in ctx.candidates
+    ]
+    ctx_ranked, rr_ms, _ = await rerank_candidates(query=payload.query, inputs=rr_inputs, top_k=min(payload.top_k, 5), reranker=reranker, enable_mmr=True)
+
+    def _serialize(cands: list) -> list[dict[str, Any]]:
+        return [
+            {
+                "chunk_id": c.chunk_id,
+                **{k: v for k, v in chunk_meta[c.chunk_id].items() if k != "contextualized_text"},
+                "dense_rank": c.dense_rank,
+                "dense_score": c.dense_score,
+                "bm25_rank": c.bm25_rank,
+                "bm25_score": c.bm25_score,
+                "rrf_score": c.rrf_score,
+                "rerank_score": c.rerank_score,
+                "final_rank": c.final_rank,
+                "matched_terms": c.matched_terms,
+            }
+            for c in cands
+        ]
+
+    return {
+        "synthetic": True,
+        "query": payload.query,
+        "intent": pq.intent.value,
+        "providers": {
+            "embedding": embedder.model_name,
+            "contextualizer": contextualizer.model_name,
+            "reranker": reranker.model_name,
+        },
+        "traditional": {"mode": "hybrid", "stage_latencies_ms": trad.stage_latencies_ms, "results": _serialize(trad.candidates)},
+        "contextual": {"mode": "contextual_hybrid+rerank", "stage_latencies_ms": {**ctx.stage_latencies_ms, "rerank_ms": rr_ms}, "results": _serialize(ctx_ranked)},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Authentication (Bearer JWT + HttpOnly Cookie)
 # ---------------------------------------------------------------------------
 
 
 @api_router.post("/auth/login", response_model=TokenResponse, tags=["Auth"])
-async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def login(payload: LoginRequest, response: Response, db: AsyncSession = Depends(get_db)) -> TokenResponse:
     email = payload.email.strip().lower()
     user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
@@ -209,6 +459,8 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> To
     settings = get_settings()
     role_name = user.role.name if user.role else RoleName.VIEWER.value
     token = create_access_token(user_id=user.id, tenant_id=user.tenant_id, role=role_name, email=user.email)
+    _set_auth_cookie(response, token)
+    await set_tenant_context(db, user.tenant_id)
     await record_audit_event(db, tenant_id=user.tenant_id, actor_user_id=user.id, action="auth.login", resource_type="user", resource_id=user.id)
     await db.commit()
     return TokenResponse(
@@ -218,9 +470,17 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> To
     )
 
 
+@api_router.post("/auth/logout", tags=["Auth"])
+async def logout(response: Response) -> dict[str, bool]:
+    response.delete_cookie(key="access_token", path="/")
+    return {"logged_out": True}
+
+
 @api_router.post("/auth/register", response_model=TokenResponse, status_code=201, tags=["Auth"])
-async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def register(payload: RegisterRequest, response: Response, db: AsyncSession = Depends(get_db)) -> TokenResponse:
     settings = get_settings()
+    if not settings.enable_public_registration:
+        raise AuthorizationError("Public registration is disabled. Request an organization invitation.")
     email = payload.email.strip().lower()
     if len(payload.password) < settings.password_min_length:
         raise ValidationAppError(f"Password must be at least {settings.password_min_length} characters.")
@@ -245,6 +505,7 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
     await db.commit()
     await db.refresh(user)
     token = create_access_token(user_id=user.id, tenant_id=user.tenant_id, role=role.name, email=user.email)
+    _set_auth_cookie(response, token)
     return TokenResponse(
         access_token=token,
         expires_in_minutes=settings.access_token_expire_minutes,
@@ -268,7 +529,7 @@ async def upload_document(
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     domain_tag: str = Form(default="general"),
-    visibility: str = Form(default="tenant"),
+    visibility: str | None = Form(default=None),
     chunking_strategy: str | None = Form(default=None),
     chunk_size: int | None = Form(default=None),
     chunk_overlap: int | None = Form(default=None),
@@ -280,11 +541,14 @@ async def upload_document(
     if not can_write_documents(user):
         PERMISSION_DENIALS_TOTAL.labels(resource_type="document_upload").inc()
         raise AuthorizationError("Role does not allow uploading documents.")
-    if visibility not in ("tenant", "restricted", "private"):
-        raise ValidationAppError("visibility must be tenant, restricted, or private.")
 
     settings = get_settings()
-    raw = await file.read()
+    await set_tenant_context(db, user.tenant_id)
+    eff_vis = visibility or settings.default_document_visibility
+    if eff_vis not in ("tenant", "restricted", "private"):
+        raise ValidationAppError("visibility must be tenant, restricted, or private.")
+
+    raw = await read_upload_bounded(file, settings.max_upload_bytes)
     clean_name, ext = validate_upload_file(
         filename=file.filename or "document.txt",
         content=raw,
@@ -294,18 +558,34 @@ async def upload_document(
     content_hash = sha256_bytes(raw)
     idem_key = idempotency_key or f"{user.tenant_id}:{content_hash}:{clean_name}"
 
-    # Duplicate check by active content hash in same tenant
+    # Return existing job safely if exact idempotency key already submitted by same tenant
+    if idempotency_key:
+        existing_job = (
+            await db.execute(
+                select(IngestionJob).where(
+                    IngestionJob.tenant_id == user.tenant_id, IngestionJob.idempotency_key == idempotency_key
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_job is not None:
+            existing_doc = (
+                await db.execute(select(Document).where(Document.id == existing_job.document_id))
+            ).scalar_one_or_none()
+            if existing_doc and await can_read_document(db, user, existing_doc):
+                return {"document": _to_doc_summary(existing_doc), "job": _to_job_summary(existing_job)}
+
+    # Duplicate check WITHOUT disclosing the other document's title or ID
     dup = (
         await db.execute(
-            select(Document).where(
+            select(Document.id).where(
                 Document.tenant_id == user.tenant_id,
                 Document.content_hash == content_hash,
                 Document.is_deleted.is_(False),
             )
         )
     ).scalar_one_or_none()
-    if dup is not None and not idempotency_key:
-        raise ConflictError(f"Duplicate document detected (matches '{dup.title}', id={dup.id}).")
+    if dup is not None:
+        raise ConflictError("An identical document already exists in this workspace.")
 
     storage = get_object_storage(settings)
     mime = file.content_type or mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
@@ -320,7 +600,7 @@ async def upload_document(
         content_hash=content_hash,
         storage_key="",
         domain_tag=domain_tag[:64],
-        visibility=visibility,
+        visibility=eff_vis,
         status=DocumentStatus.UPLOADED.value,
         latest_version=1,
         active_version=0,
@@ -360,7 +640,7 @@ async def upload_document(
         action="document.upload",
         resource_type="document",
         resource_id=doc.id,
-        details={"filename": clean_name, "size": len(raw), "visibility": visibility},
+        details={"filename": clean_name, "size": len(raw), "visibility": eff_vis},
     )
     await db.commit()
 
@@ -384,23 +664,24 @@ async def list_documents(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentListResponse:
+    await set_tenant_context(db, user.tenant_id)
     auth_ids = await resolve_authorized_document_ids(db, user, ready_only=False)
     if not auth_ids:
         return DocumentListResponse(items=[], total=0, page=page, page_size=page_size)
 
-    stmt = select(Document).where(Document.id.in_(auth_ids), Document.is_deleted.is_(False))
+    base = select(Document).where(Document.id.in_(auth_ids), Document.is_deleted.is_(False))
     if status:
-        stmt = stmt.where(Document.status == status.upper())
+        base = base.where(Document.status == status.upper())
     if domain_tag:
-        stmt = stmt.where(Document.domain_tag == domain_tag)
+        base = base.where(Document.domain_tag == domain_tag)
     if search:
         like = f"%{search.strip()}%"
-        stmt = stmt.where(Document.title.ilike(like) | Document.filename.ilike(like))
+        base = base.where(Document.title.ilike(like) | Document.filename.ilike(like))
 
-    all_docs = (await db.execute(stmt.order_by(desc(Document.created_at)))).scalars().all()
-    total = len(all_docs)
-    start = (page - 1) * page_size
-    page_docs = all_docs[start : start + page_size]
+    total = int((await db.execute(select(func.count()).select_from(base.subquery()))).scalar() or 0)
+    page_docs = (
+        await db.execute(base.order_by(desc(Document.created_at)).offset((page - 1) * page_size).limit(page_size))
+    ).scalars().all()
     return DocumentListResponse(items=[_to_doc_summary(d) for d in page_docs], total=total, page=page, page_size=page_size)
 
 
@@ -410,8 +691,9 @@ async def get_document(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentSummary:
+    await set_tenant_context(db, user.tenant_id)
     doc = (await db.execute(select(Document).where(Document.id == doc_id, Document.is_deleted.is_(False)))).scalar_one_or_none()
-    if doc is None or not await user_can_read_document(db, user, doc):
+    if doc is None or not await can_read_document(db, user, doc):
         PERMISSION_DENIALS_TOTAL.labels(resource_type="document").inc()
         raise NotFoundError("Document not found or access denied.")
     return _to_doc_summary(doc)
@@ -421,11 +703,14 @@ async def get_document(
 async def get_document_chunks(
     doc_id: str,
     version: int | None = Query(default=None, ge=1),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[ChunkSummary]:
+    await set_tenant_context(db, user.tenant_id)
     doc = (await db.execute(select(Document).where(Document.id == doc_id, Document.is_deleted.is_(False)))).scalar_one_or_none()
-    if doc is None or not await user_can_read_document(db, user, doc):
+    if doc is None or not await can_read_document(db, user, doc):
         raise NotFoundError("Document not found or access denied.")
     target_ver = version or doc.active_version or doc.latest_version
     chunks = (
@@ -437,6 +722,8 @@ async def get_document_chunks(
                 DocumentChunk.document_version == target_ver,
             )
             .order_by(DocumentChunk.chunk_position)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
     ).scalars().all()
     return [
@@ -464,8 +751,9 @@ async def get_document_versions(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[DocumentVersionSummary]:
+    await set_tenant_context(db, user.tenant_id)
     doc = (await db.execute(select(Document).where(Document.id == doc_id, Document.is_deleted.is_(False)))).scalar_one_or_none()
-    if doc is None or not await user_can_read_document(db, user, doc):
+    if doc is None or not await can_read_document(db, user, doc):
         raise NotFoundError("Document not found or access denied.")
     vers = (
         await db.execute(
@@ -500,12 +788,13 @@ async def update_document_permissions(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await set_tenant_context(db, user.tenant_id)
     doc = (await db.execute(select(Document).where(Document.id == doc_id, Document.is_deleted.is_(False)))).scalar_one_or_none()
     if doc is None or doc.tenant_id != user.tenant_id:
         raise NotFoundError("Document not found.")
-    if not (is_admin(user) or doc.owner_id == user.id):
+    if not await can_manage_document_permissions(db, user, doc):
         PERMISSION_DENIALS_TOTAL.labels(resource_type="document_permissions").inc()
-        raise AuthorizationError("Only administrators or document owners may change permissions.")
+        raise AuthorizationError("Only administrators, owners, or document admins may change permissions.")
 
     doc.visibility = payload.visibility
     await db.execute(delete(DocumentPermission).where(DocumentPermission.document_id == doc.id))
@@ -544,11 +833,11 @@ async def reindex_document(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await set_tenant_context(db, user.tenant_id)
     doc = (await db.execute(select(Document).where(Document.id == doc_id, Document.is_deleted.is_(False)))).scalar_one_or_none()
-    if doc is None or not await user_can_read_document(db, user, doc):
-        raise NotFoundError("Document not found or access denied.")
-    if not (is_admin(user) or doc.owner_id == user.id or user.role.name == RoleName.EDITOR.value):
-        raise AuthorizationError("Insufficient permissions to reindex document.")
+    if doc is None or not await can_write_document(db, user, doc):
+        PERMISSION_DENIALS_TOTAL.labels(resource_type="document_reindex").inc()
+        raise AuthorizationError("Insufficient permissions to reindex this document.")
 
     settings = get_settings()
     req = payload or ReindexRequest()
@@ -593,12 +882,13 @@ async def delete_document(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Delete document and cascade purge across indexes, KG, object storage, and caches."""
+    await set_tenant_context(db, user.tenant_id)
     doc = (await db.execute(select(Document).where(Document.id == doc_id, Document.is_deleted.is_(False)))).scalar_one_or_none()
     if doc is None or doc.tenant_id != user.tenant_id:
         raise NotFoundError("Document not found.")
-    if not (is_admin(user) or doc.owner_id == user.id or user.role.name == RoleName.EDITOR.value):
-        raise AuthorizationError("Insufficient permissions to delete document.")
+    if not await can_delete_document(db, user, doc):
+        PERMISSION_DENIALS_TOTAL.labels(resource_type="document_delete").inc()
+        raise AuthorizationError("Insufficient permissions to delete this document.")
 
     storage_keys = [
         v.storage_key
@@ -625,10 +915,14 @@ async def list_jobs(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[JobSummary]:
+    await set_tenant_context(db, user.tenant_id)
+    auth_ids = await resolve_authorized_document_ids(db, user, ready_only=False)
+    if not auth_ids:
+        return []
     jobs = (
         await db.execute(
             select(IngestionJob)
-            .where(IngestionJob.tenant_id == user.tenant_id)
+            .where(IngestionJob.tenant_id == user.tenant_id, IngestionJob.document_id.in_(auth_ids))
             .order_by(desc(IngestionJob.created_at))
             .limit(100)
         )
@@ -642,11 +936,13 @@ async def get_job(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JobSummary:
+    await set_tenant_context(db, user.tenant_id)
     job = (
         await db.execute(select(IngestionJob).where(IngestionJob.id == job_id, IngestionJob.tenant_id == user.tenant_id))
     ).scalar_one_or_none()
-    if job is None:
-        raise NotFoundError("Ingestion job not found.")
+    if job is None or not await can_view_ingestion_job(db, user, job):
+        PERMISSION_DENIALS_TOTAL.labels(resource_type="ingestion_job").inc()
+        raise NotFoundError("Ingestion job not found or access denied.")
     return _to_job_summary(job)
 
 
@@ -656,11 +952,15 @@ async def cancel_job(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JobSummary:
+    await set_tenant_context(db, user.tenant_id)
     job = (
         await db.execute(select(IngestionJob).where(IngestionJob.id == job_id, IngestionJob.tenant_id == user.tenant_id))
     ).scalar_one_or_none()
     if job is None:
         raise NotFoundError("Ingestion job not found.")
+    if not await can_cancel_ingestion_job(db, user, job):
+        PERMISSION_DENIALS_TOTAL.labels(resource_type="ingestion_job_cancel").inc()
+        raise AuthorizationError("Insufficient permissions to cancel this ingestion job.")
     if job.status in (DocumentStatus.READY.value, DocumentStatus.FAILED.value, DocumentStatus.CANCELLED.value):
         return _to_job_summary(job)
     job.cancel_requested = True
@@ -674,10 +974,14 @@ async def list_ingestion_failures(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    await set_tenant_context(db, user.tenant_id)
+    auth_ids = await resolve_authorized_document_ids(db, user, ready_only=False)
+    if not auth_ids:
+        return []
     rows = (
         await db.execute(
             select(IngestionFailure)
-            .where(IngestionFailure.tenant_id == user.tenant_id)
+            .where(IngestionFailure.tenant_id == user.tenant_id, IngestionFailure.document_id.in_(auth_ids))
             .order_by(desc(IngestionFailure.created_at))
             .limit(50)
         )
@@ -699,7 +1003,7 @@ async def list_ingestion_failures(
 
 
 # ---------------------------------------------------------------------------
-# Search, Query & SSE Streaming
+# Search, Query & Honest Real-Stage SSE Streaming (zero artificial sleeps!)
 # ---------------------------------------------------------------------------
 
 
@@ -738,34 +1042,24 @@ async def hybrid_search(
     )
 
 
-async def _run_full_query(
-    db: AsyncSession,
-    user: User,
-    payload: QueryRequest,
-) -> QueryResponse:
-    t0 = time.perf_counter()
-    conv: Conversation | None = None
+async def _prepare_conversation(
+    db: AsyncSession, user: User, payload: QueryRequest
+) -> tuple[Conversation, list[dict[str, str]], list[str]]:
+    await set_tenant_context(db, user.tenant_id)
     history_turns: list[dict[str, str]] = []
     history_user_texts: list[str] = []
-
     if payload.conversation_id:
         conv = (
-            await db.execute(
-                select(Conversation).where(
-                    Conversation.id == payload.conversation_id,
-                    Conversation.tenant_id == user.tenant_id,
-                    Conversation.user_id == user.id,
-                )
-            )
+            await db.execute(select(Conversation).where(Conversation.id == payload.conversation_id))
         ).scalar_one_or_none()
-        if conv is None:
+        if conv is None or not await can_view_conversation(user, conv):
             raise NotFoundError("Conversation not found.")
         prev_msgs = (
             await db.execute(
-                select(Message).where(Message.conversation_id == conv.id).order_by(Message.created_at)
+                select(Message).where(Message.conversation_id == conv.id).order_by(desc(Message.created_at)).limit(8)
             )
         ).scalars().all()
-        for m in prev_msgs[-8:]:
+        for m in reversed(prev_msgs):
             history_turns.append({"role": m.role, "content": m.content})
             if m.role == "user":
                 history_user_texts.append(m.content)
@@ -777,39 +1071,23 @@ async def _run_full_query(
         )
         db.add(conv)
         await db.flush()
-
-    user_msg = Message(
-        conversation_id=conv.id,
-        tenant_id=user.tenant_id,
-        role="user",
-        content=payload.query,
-    )
-    db.add(user_msg)
+    db.add(Message(conversation_id=conv.id, tenant_id=user.tenant_id, role="user", content=payload.query))
     await db.flush()
+    return conv, history_turns, history_user_texts
 
-    ret = await execute_retrieval_pipeline(
-        db,
-        user=user,
-        query=payload.query,
-        top_k=payload.top_k,
-        mode=payload.mode,
-        use_reranker=payload.use_reranker,
-        document_ids=payload.document_ids,
-        conversation_history=history_user_texts,
-    )
 
-    gen = await generate_grounded_answer(
-        query=ret.processed_query.effective_query,
-        intent=ret.processed_query.intent,
-        sources=ret.sources,
-        conversation_history=history_turns,
-    )
+async def _persist_answer(
+    db: AsyncSession,
+    user: User,
+    conv: Conversation,
+    payload: QueryRequest,
+    ret: Any,
+    gen: Any,
+    total_ms: float,
+) -> QueryResponse:
     if gen.rejected_citations:
         CITATION_FAILURES_TOTAL.inc(len(gen.rejected_citations))
-
-    total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     stage_ms = {**ret.stage_latencies_ms, "generation_ms": round(max(0.0, total_ms - ret.latency_ms), 3)}
-
     asst_msg = Message(
         conversation_id=conv.id,
         tenant_id=user.tenant_id,
@@ -819,7 +1097,7 @@ async def _run_full_query(
         conflicting_evidence_json=gen.conflicting_evidence,
         limitations_json=gen.limitations,
         retrieval_run_id=ret.retrieval_run_id,
-        model_version=gen.model_version,
+        model_version=f"{gen.provider_name}:{gen.model_version}",
         token_usage_json=gen.token_usage,
         latency_ms=total_ms,
     )
@@ -871,7 +1149,7 @@ async def _run_full_query(
         citations=cit_responses,
         conflicting_evidence=gen.conflicting_evidence,
         limitations=gen.limitations,
-        model_version=gen.model_version,
+        model_version=f"{gen.provider_name}:{gen.model_version}",
         token_usage=gen.token_usage,
         latency_ms=total_ms,
         stage_latencies_ms=stage_ms,
@@ -885,7 +1163,26 @@ async def grounded_query(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> QueryResponse:
-    return await _run_full_query(db, user, payload)
+    t0 = time.perf_counter()
+    conv, history_turns, history_user_texts = await _prepare_conversation(db, user, payload)
+    ret = await execute_retrieval_pipeline(
+        db,
+        user=user,
+        query=payload.query,
+        top_k=payload.top_k,
+        mode=payload.mode,
+        use_reranker=payload.use_reranker,
+        document_ids=payload.document_ids,
+        conversation_history=history_user_texts,
+    )
+    gen = await generate_grounded_answer(
+        query=ret.processed_query.effective_query,
+        intent=ret.processed_query.intent,
+        sources=ret.sources,
+        conversation_history=history_turns,
+    )
+    total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return await _persist_answer(db, user, conv, payload, ret, gen, total_ms)
 
 
 @api_router.post("/query/stream", tags=["Retrieval"])
@@ -894,20 +1191,50 @@ async def grounded_query_stream(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
-    result = await _run_full_query(db, user, payload)
+    """Honest real-stage SSE streaming with zero artificial delays."""
 
     async def event_generator() -> AsyncGenerator[str, None]:
-        yield f"data: {json.dumps({'type': 'meta', 'conversation_id': result.conversation_id, 'intent': result.intent, 'evidence_status': result.evidence_status})}\n\n"
-        words = result.answer.split(" ")
-        chunk_buf: list[str] = []
-        for idx, word in enumerate(words, start=1):
-            chunk_buf.append(word)
-            if len(chunk_buf) >= 5 or idx == len(words):
-                text = " ".join(chunk_buf) + ("" if idx == len(words) else " ")
-                chunk_buf.clear()
-                yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
-                await asyncio.sleep(0.01)
-        yield f"data: {json.dumps({'type': 'final', 'payload': result.model_dump()})}\n\n"
+        t0 = time.perf_counter()
+        try:
+            yield _sse_event("stage", {"stage": "understanding_query", "label": "Understanding query"})
+            conv, history_turns, history_user_texts = await _prepare_conversation(db, user, payload)
+
+            yield _sse_event("stage", {"stage": "retrieving", "label": "Finding authorized evidence"})
+            ret = await execute_retrieval_pipeline(
+                db,
+                user=user,
+                query=payload.query,
+                top_k=payload.top_k,
+                mode=payload.mode,
+                use_reranker=payload.use_reranker,
+                document_ids=payload.document_ids,
+                conversation_history=history_user_texts,
+            )
+
+            yield _sse_event(
+                "meta",
+                {
+                    "conversation_id": conv.id,
+                    "intent": ret.processed_query.intent.value,
+                    "authorized_documents": ret.total_authorized_documents,
+                    "candidate_count": len(ret.sources),
+                },
+            )
+            yield _sse_event("stage", {"stage": "generating", "label": "Synthesizing grounded answer"})
+            gen = await generate_grounded_answer(
+                query=ret.processed_query.effective_query,
+                intent=ret.processed_query.intent,
+                sources=ret.sources,
+                conversation_history=history_turns,
+            )
+
+            yield _sse_event("stage", {"stage": "validating_citations", "label": "Validating verbatim citations"})
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            result = await _persist_answer(db, user, conv, payload, ret, gen, total_ms)
+            yield _sse_event("final", {"payload": result.model_dump()})
+        except Exception as exc:
+            await db.rollback()
+            yield _sse_event("error", {"error": str(exc)})
 
     return StreamingResponse(
         event_generator(),
@@ -917,21 +1244,25 @@ async def grounded_query_stream(
 
 
 # ---------------------------------------------------------------------------
-# Conversations & Feedback
+# Conversations (with Historical Citation Re-Authorization & Redaction!)
 # ---------------------------------------------------------------------------
 
 
 @api_router.get("/conversations", tags=["Conversations"])
 async def list_conversations(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    await set_tenant_context(db, user.tenant_id)
     convs = (
         await db.execute(
             select(Conversation)
             .where(Conversation.tenant_id == user.tenant_id, Conversation.user_id == user.id)
             .order_by(desc(Conversation.updated_at))
-            .limit(50)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
     ).scalars().all()
     return [
@@ -946,6 +1277,7 @@ async def create_conversation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await set_tenant_context(db, user.tenant_id)
     conv = Conversation(tenant_id=user.tenant_id, user_id=user.id, title=payload.title)
     db.add(conv)
     await db.commit()
@@ -958,46 +1290,48 @@ async def get_conversation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    conv = (
-        await db.execute(
-            select(Conversation).where(
-                Conversation.id == conv_id, Conversation.tenant_id == user.tenant_id, Conversation.user_id == user.id
-            )
-        )
-    ).scalar_one_or_none()
-    if conv is None:
+    await set_tenant_context(db, user.tenant_id)
+    conv = (await db.execute(select(Conversation).where(Conversation.id == conv_id))).scalar_one_or_none()
+    if conv is None or not await can_view_conversation(user, conv):
         raise NotFoundError("Conversation not found.")
+
     msgs = (
         await db.execute(select(Message).where(Message.conversation_id == conv.id).order_by(Message.created_at))
     ).scalars().all()
+    msg_ids = [m.id for m in msgs]
+    cits_by_msg: dict[str, list[Citation]] = {}
+    if msg_ids:
+        all_cits = (await db.execute(select(Citation).where(Citation.message_id.in_(msg_ids)))).scalars().all()
+        for c in all_cits:
+            cits_by_msg.setdefault(c.message_id, []).append(c)
+
+    # Re-authorize every historical citation against CURRENT permissions & active documents
+    auth_doc_ids = set(await resolve_authorized_document_ids(db, user, ready_only=True))
+
     msg_list = []
     for m in msgs:
-        cits = (await db.execute(select(Citation).where(Citation.message_id == m.id))).scalars().all()
+        safe_content, safe_cits, was_redacted = await filter_and_redact_historical_message(
+            authorized_doc_ids=auth_doc_ids,
+            content=m.content,
+            citations=cits_by_msg.get(m.id, []),
+            role=m.role,
+        )
         msg_list.append(
             {
                 "id": m.id,
                 "role": m.role,
-                "content": m.content,
-                "evidence_status": m.evidence_status,
-                "conflicting_evidence": m.conflicting_evidence_json or [],
-                "limitations": m.limitations_json or [],
+                "content": safe_content,
+                "evidence_status": "INSUFFICIENT_EVIDENCE" if was_redacted else m.evidence_status,
+                "redacted": was_redacted,
+                "conflicting_evidence": [] if was_redacted else (m.conflicting_evidence_json or []),
+                "limitations": (
+                    ["Historical answer redacted because a cited document is revoked or deleted."]
+                    if was_redacted
+                    else (m.limitations_json or [])
+                ),
                 "retrieval_run_id": m.retrieval_run_id,
                 "latency_ms": m.latency_ms,
-                "citations": [
-                    {
-                        "source_id": c.source_id,
-                        "chunk_id": c.chunk_id,
-                        "document_id": c.document_id,
-                        "document_version": c.document_version,
-                        "title": c.title,
-                        "page_number": c.page_number,
-                        "section": c.section,
-                        "original_excerpt": c.original_excerpt,
-                        "source_location": c.source_location,
-                        "verified": c.verified,
-                    }
-                    for c in cits
-                ],
+                "citations": safe_cits,
                 "created_at": m.created_at.isoformat(),
             }
         )
@@ -1010,6 +1344,12 @@ async def submit_feedback(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await set_tenant_context(db, user.tenant_id)
+    if not await can_submit_feedback(
+        db, user, message_id=payload.message_id, retrieval_run_id=payload.retrieval_run_id
+    ):
+        PERMISSION_DENIALS_TOTAL.labels(resource_type="feedback").inc()
+        raise AuthorizationError("Cannot submit feedback on an unauthorized message or retrieval run.")
     fb = Feedback(
         tenant_id=user.tenant_id,
         user_id=user.id,
@@ -1026,13 +1366,17 @@ async def submit_feedback(
 
 @api_router.get("/feedback", tags=["Feedback"])
 async def list_feedback(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    await set_tenant_context(db, user.tenant_id)
+    stmt = select(Feedback).where(Feedback.tenant_id == user.tenant_id)
+    if not (user.role and user.role.name == RoleName.ADMIN.value):
+        stmt = stmt.where(Feedback.user_id == user.id)
     rows = (
-        await db.execute(
-            select(Feedback).where(Feedback.tenant_id == user.tenant_id).order_by(desc(Feedback.created_at)).limit(100)
-        )
+        await db.execute(stmt.order_by(desc(Feedback.created_at)).offset((page - 1) * page_size).limit(page_size))
     ).scalars().all()
     return [
         {
@@ -1059,12 +1403,9 @@ async def run_evaluation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    corpus_path = Path(__file__).resolve().parents[3] / "research" / "evaluation_datasets" / "benchmark_corpus.json"
-    if not corpus_path.exists():
-        alt = Path("/app/research/evaluation_datasets/benchmark_corpus.json")
-        if alt.exists():
-            corpus_path = alt
-    if not corpus_path.exists():
+    await set_tenant_context(db, user.tenant_id)
+    corpus_path = _find_benchmark_corpus_path()
+    if corpus_path is None:
         raise NotFoundError("Reference evaluation corpus file not found.")
 
     raw = json.loads(corpus_path.read_text(encoding="utf-8"))
@@ -1119,6 +1460,7 @@ async def list_evaluations(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    await set_tenant_context(db, user.tenant_id)
     runs = (
         await db.execute(
             select(EvaluationRun)
@@ -1147,6 +1489,7 @@ async def get_evaluation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await set_tenant_context(db, user.tenant_id)
     run = (
         await db.execute(
             select(EvaluationRun).where(EvaluationRun.id == eval_id, EvaluationRun.tenant_id == user.tenant_id)
@@ -1178,6 +1521,7 @@ async def knowledge_graph_view(
 ) -> dict[str, Any]:
     if not get_settings().feature_knowledge_graph:
         raise UnsupportedFeatureError("Knowledge graph module is disabled.")
+    await set_tenant_context(db, user.tenant_id)
     auth_ids = set(await resolve_authorized_document_ids(db, user, ready_only=True))
     return await get_authorized_subgraph(db, tenant_id=user.tenant_id, authorized_doc_ids=auth_ids, seed_entity=seed, max_hops=max_hops)
 
@@ -1197,6 +1541,7 @@ async def run_structured_query(
 ) -> dict[str, Any]:
     if not get_settings().feature_structured_sql_retrieval:
         raise UnsupportedFeatureError("Structured SQL retrieval module is disabled.")
+    await set_tenant_context(db, user.tenant_id)
     return await execute_structured_query(
         db,
         tenant_id=user.tenant_id,
@@ -1208,7 +1553,7 @@ async def run_structured_query(
 
 
 # ---------------------------------------------------------------------------
-# Dashboard, Monitoring & Admin Registries
+# Dashboard (SQL Aggregates, Scoped Stats) & Admin Registries
 # ---------------------------------------------------------------------------
 
 
@@ -1218,18 +1563,48 @@ async def dashboard_summary(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     settings = get_settings()
+    await set_tenant_context(db, user.tenant_id)
     auth_ids = await resolve_authorized_document_ids(db, user, ready_only=False)
     ready_count = 0
     chunk_total = 0
+    job_count = 0
     if auth_ids:
-        docs = (await db.execute(select(Document).where(Document.id.in_(auth_ids), Document.is_deleted.is_(False)))).scalars().all()
-        ready_count = sum(1 for d in docs if d.status == DocumentStatus.READY.value)
-        chunk_total = sum(d.chunk_count for d in docs)
-    conv_count = int((await db.execute(select(func.count(Conversation.id)).where(Conversation.tenant_id == user.tenant_id, Conversation.user_id == user.id))).scalar() or 0)
-    eval_count = int((await db.execute(select(func.count(EvaluationRun.id)).where(EvaluationRun.tenant_id == user.tenant_id))).scalar() or 0)
-    fb_count = int((await db.execute(select(func.count(Feedback.id)).where(Feedback.tenant_id == user.tenant_id))).scalar() or 0)
-    job_count = int((await db.execute(select(func.count(IngestionJob.id)).where(IngestionJob.tenant_id == user.tenant_id))).scalar() or 0)
-    cache_stats = get_cache(settings.cache_backend, settings.redis_url, settings.cache_default_ttl_seconds).stats()
+        agg = (
+            await db.execute(
+                select(
+                    func.count(Document.id),
+                    func.coalesce(func.sum(Document.chunk_count), 0),
+                ).where(
+                    Document.id.in_(auth_ids),
+                    Document.is_deleted.is_(False),
+                    Document.status == DocumentStatus.READY.value,
+                )
+            )
+        ).one()
+        ready_count = int(agg[0] or 0)
+        chunk_total = int(agg[1] or 0)
+        job_count = int(
+            (await db.execute(select(func.count(IngestionJob.id)).where(IngestionJob.tenant_id == user.tenant_id, IngestionJob.document_id.in_(auth_ids)))).scalar() or 0
+        )
+
+    conv_count = int(
+        (await db.execute(select(func.count(Conversation.id)).where(Conversation.tenant_id == user.tenant_id, Conversation.user_id == user.id))).scalar() or 0
+    )
+    eval_count = int(
+        (await db.execute(select(func.count(EvaluationRun.id)).where(EvaluationRun.tenant_id == user.tenant_id))).scalar() or 0
+    )
+    fb_count = int(
+        (await db.execute(select(func.count(Feedback.id)).where(Feedback.tenant_id == user.tenant_id, Feedback.user_id == user.id))).scalar() or 0
+    )
+
+    is_admin_user = bool(user.role and user.role.name == RoleName.ADMIN.value)
+    cache_stats = (
+        get_cache(settings.cache_backend, settings.redis_url, settings.cache_default_ttl_seconds).stats()
+        if is_admin_user
+        else {"backend": settings.cache_backend, "hit_rate": 0.0, "hits": 0, "misses": 0, "scoped": True}
+    )
+    indexes = get_index_manager().stats() if is_admin_user else {"authorized_chunks": chunk_total}
+
     return {
         "authorized_documents": len(auth_ids),
         "ready_documents": ready_count,
@@ -1239,7 +1614,7 @@ async def dashboard_summary(
         "feedback_items": fb_count,
         "ingestion_jobs": job_count,
         "cache": cache_stats,
-        "indexes": get_index_manager().stats(),
+        "indexes": indexes,
         "providers": {
             "embedding": f"{settings.embedding_provider} ({settings.embedding_model_name})",
             "contextualizer": f"{settings.contextualizer_provider} ({settings.contextualizer_model_name})",
@@ -1261,6 +1636,7 @@ async def admin_overview(
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await set_tenant_context(db, admin.tenant_id)
     models = (await db.execute(select(ModelVersion))).scalars().all()
     prompts = (await db.execute(select(PromptVersion))).scalars().all()
     users = (await db.execute(select(User).where(User.tenant_id == admin.tenant_id))).scalars().all()

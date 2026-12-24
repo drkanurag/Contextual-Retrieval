@@ -335,7 +335,10 @@ class EmbeddingRecord(Base):
 
 class IngestionJob(Base):
     __tablename__ = "ingestion_jobs"
-    __table_args__ = (Index("ix_ingestion_jobs_tenant_status", "tenant_id", "status"),)
+    __table_args__ = (
+        Index("ix_ingestion_jobs_tenant_status", "tenant_id", "status"),
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_job_tenant_idempotency"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -348,11 +351,29 @@ class IngestionJob(Base):
     stage_progress: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     stage_timings_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class TransactionalOutboxEvent(Base):
+    """Transactional outbox for durable index publication and cache invalidation events."""
+
+    __tablename__ = "outbox_events"
+    __table_args__ = (Index("ix_outbox_pending", "processed", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    aggregate_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    processed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -627,6 +648,7 @@ class KGRelation(Base):
     )
     relation_type: Mapped[str] = mapped_column(String(64), nullable=False)
     document_id: Mapped[str] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     chunk_id: Mapped[str] = mapped_column(String(64), nullable=False)
     evidence_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
     verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

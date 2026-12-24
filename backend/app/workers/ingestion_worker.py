@@ -1,13 +1,14 @@
-"""Asynchronous document ingestion pipeline with full lifecycle states and atomic activation."""
+"""Durable ingestion worker with lease claims, monotonic activation, and transactional outbox."""
 
 from __future__ import annotations
 
 import asyncio
 import math
+import socket
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chunking.chunkers import chunk_document
@@ -18,7 +19,7 @@ from app.core.database import get_session_factory
 from app.core.logging import get_logger
 from app.embeddings.providers import get_embedding_provider
 from app.indexing.manager import get_index_manager
-from app.knowledge_graph.graph import index_chunk_into_kg
+from app.knowledge_graph.graph import index_chunk_into_kg, remove_stale_kg_versions
 from app.models.entities import (
     ContextualMetadata,
     Document,
@@ -29,6 +30,7 @@ from app.models.entities import (
     EmbeddingRecord,
     IngestionFailure,
     IngestionJob,
+    TransactionalOutboxEvent,
 )
 from app.monitoring.metrics import ACTIVE_INGESTION_JOBS, INGESTION_JOBS_TOTAL
 from app.parsing.parsers import parse_document
@@ -36,6 +38,66 @@ from app.security.authorization import bump_tenant_permission_version
 from app.storage.object_store import get_object_storage
 
 logger = get_logger(__name__)
+
+
+async def claim_next_queued_job(
+    db: AsyncSession,
+    *,
+    worker_id: str | None = None,
+    lease_seconds: int = 300,
+) -> str | None:
+    """Atomically claim one eligible job using `FOR UPDATE SKIP LOCKED` on PostgreSQL."""
+    cfg = get_settings()
+    wid = worker_id or f"worker-{socket.gethostname()}"
+    now = datetime.now(UTC)
+    lease_until = now + timedelta(seconds=lease_seconds)
+
+    if cfg.is_postgres:
+        row = (
+            await db.execute(
+                text(
+                    """
+                    SELECT id FROM ingestion_jobs
+                    WHERE (status = 'UPLOADED' OR (status = 'VALIDATING' AND lease_expires_at < :now))
+                      AND cancel_requested = false
+                      AND available_at <= :now
+                    ORDER BY created_at
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                    """
+                ),
+                {"now": now},
+            )
+        ).first()
+        if row is None:
+            return None
+        job_id = str(row[0])
+        await db.execute(
+            update(IngestionJob)
+            .where(IngestionJob.id == job_id)
+            .values(worker_id=wid, lease_expires_at=lease_until, started_at=now)
+        )
+        await db.commit()
+        return job_id
+
+    # Portable atomic claim for SQLite local dev
+    stmt = (
+        select(IngestionJob)
+        .where(
+            IngestionJob.status == DocumentStatus.UPLOADED.value,
+            IngestionJob.cancel_requested.is_(False),
+        )
+        .order_by(IngestionJob.created_at)
+        .limit(1)
+    )
+    job = (await db.execute(stmt)).scalar_one_or_none()
+    if job is None:
+        return None
+    job.worker_id = wid
+    job.lease_expires_at = lease_until
+    job.started_at = now
+    await db.commit()
+    return job.id
 
 
 async def _update_stage(
@@ -47,7 +109,6 @@ async def _update_stage(
     progress: float,
     stage_timings: dict[str, float],
 ) -> bool:
-    """Persist stage transition; returns False if cancellation was requested."""
     await db.refresh(job)
     if job.cancel_requested:
         job.status = DocumentStatus.CANCELLED.value
@@ -63,7 +124,6 @@ async def _update_stage(
     job.stage_progress = progress
     job.stage_timings_json = dict(stage_timings)
     ver.status = status.value
-    # Preserve READY status of previous active version while reindexing a new revision!
     if doc.active_version == 0:
         doc.status = status.value
     await db.commit()
@@ -71,7 +131,7 @@ async def _update_stage(
 
 
 async def process_ingestion_job(job_id: str, settings: Settings | None = None) -> None:
-    """Execute end-to-end ingestion lifecycle with atomic revision activation."""
+    """Execute end-to-end ingestion lifecycle with atomic, monotonic revision activation."""
     cfg = settings or get_settings()
     factory = get_session_factory()
     storage = get_object_storage(cfg)
@@ -83,11 +143,12 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
     ACTIVE_INGESTION_JOBS.inc()
     stage_timings: dict[str, float] = {}
     current_stage = DocumentStatus.VALIDATING.value
+    committed_activation = False
 
     try:
         async with factory() as db:
             job = (await db.execute(select(IngestionJob).where(IngestionJob.id == job_id))).scalar_one_or_none()
-            if job is None:
+            if job is None or job.cancel_requested:
                 return
             doc = (await db.execute(select(Document).where(Document.id == job.document_id))).scalar_one_or_none()
             ver = (
@@ -161,7 +222,7 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                     raise ValueError("Document produced zero chunks after parsing.")
                 stage_timings["chunking_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
-                # 4. CONTEXTUALIZING
+                # 4. CONTEXTUALIZING (bounded parallel + neighbor-aware)
                 current_stage = DocumentStatus.CONTEXTUALIZING.value
                 t0 = time.perf_counter()
                 if not await _update_stage(db, job, doc, ver, DocumentStatus.CONTEXTUALIZING, 0.6, stage_timings):
@@ -173,11 +234,13 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                     prompt_version=cfg.contextualizer_prompt_version,
                     cache=cache,
                     tenant_id=doc.tenant_id,
+                    concurrency=cfg.contextualizer_concurrency,
+                    allow_fallback=cfg.allow_provider_fallback,
                 )
                 ctx_by_id = {r.chunk_id: r for r in ctx_results}
                 stage_timings["contextualizing_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
-                # 5. EMBEDDING (both original & contextual variants for honest ablation)
+                # 5. EMBEDDING (original + contextual variants for clean ablation)
                 current_stage = DocumentStatus.EMBEDDING.value
                 t0 = time.perf_counter()
                 if not await _update_stage(db, job, doc, ver, DocumentStatus.EMBEDDING, 0.78, stage_timings):
@@ -188,13 +251,22 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                 ctx_vectors = await asyncio.to_thread(embedder.embed_documents, ctx_texts)
                 stage_timings["embedding_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
-                # 6. INDEXING (atomic revision persistence + swap)
+                # 6. INDEXING (final cancellation & monotonic version check before atomic swap)
                 current_stage = DocumentStatus.INDEXING.value
                 t0 = time.perf_counter()
                 if not await _update_stage(db, job, doc, ver, DocumentStatus.INDEXING, 0.92, stage_timings):
                     return
 
-                # Insert parent DocumentChunk rows first and flush so SQLite/Postgres FK checks pass
+                await db.refresh(doc)
+                if ver.version_number < doc.active_version:
+                    job.status = DocumentStatus.CANCELLED.value
+                    job.error_message = f"Superseded by newer active version v{doc.active_version}."
+                    job.completed_at = datetime.now(UTC)
+                    ver.status = DocumentStatus.CANCELLED.value
+                    await db.commit()
+                    return
+
+                # Parent DocumentChunk rows flushed before FK-referencing metadata/embeddings
                 for draft in drafts:
                     ctx_r = ctx_by_id[draft.chunk_id]
                     db.add(
@@ -269,25 +341,32 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                             norm=round(ctx_norm, 6),
                         )
                     )
-                    if cfg.feature_knowledge_graph:
+                    if cfg.feature_knowledge_graph and not draft.is_parent_chunk:
                         await index_chunk_into_kg(
                             db,
                             tenant_id=doc.tenant_id,
                             document_id=doc.id,
+                            document_version=ver.version_number,
                             chunk_id=draft.chunk_id,
                             original_text=draft.original_text,
                         )
 
-                # Atomic swap: deactivate previous versions, activate new revision
+                # Atomic swap + purge superseded KG edges + transactional outbox event
                 await db.execute(
                     update(DocumentVersion)
                     .where(DocumentVersion.document_id == doc.id, DocumentVersion.id != ver.id)
                     .values(is_active=False)
                 )
+                if cfg.feature_knowledge_graph:
+                    await remove_stale_kg_versions(
+                        db, tenant_id=doc.tenant_id, document_id=doc.id, active_version=ver.version_number
+                    )
+
                 ver.is_active = True
                 ver.status = DocumentStatus.READY.value
                 ver.embedding_model_version = embedder.model_name
-                ver.contextualization_model_version = contextualizer.model_name
+                actual_ctx_model = ctx_results[0].model_version if ctx_results else contextualizer.model_name
+                ver.contextualization_model_version = actual_ctx_model
                 ver.prompt_version = cfg.contextualizer_prompt_version
                 ver.activated_at = datetime.now(UTC)
 
@@ -298,42 +377,58 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
 
                 job.status = DocumentStatus.READY.value
                 job.stage_progress = 1.0
+                job.lease_expires_at = None
                 job.completed_at = datetime.now(UTC)
                 stage_timings["indexing_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 job.stage_timings_json = dict(stage_timings)
 
+                db.add(
+                    TransactionalOutboxEvent(
+                        tenant_id=doc.tenant_id,
+                        event_type="document.revision.activated",
+                        aggregate_id=doc.id,
+                        payload_json={"version": ver.version_number, "chunk_count": len(drafts)},
+                    )
+                )
                 await bump_tenant_permission_version(db, doc.tenant_id)
                 await db.commit()
+                committed_activation = True
 
-                # Update live in-memory indexes & invalidate tenant caches
-                idx_mgr.remove_document(doc.tenant_id, doc.id)
-                for draft, std_v, ctx_v in zip(drafts, std_vectors, ctx_vectors, strict=True):
-                    ctx_r = ctx_by_id[draft.chunk_id]
-                    idx_mgr.index_chunk(
-                        chunk_id=draft.chunk_id,
-                        tenant_id=doc.tenant_id,
-                        document_id=doc.id,
-                        original_text=draft.original_text,
-                        contextualized_text=ctx_r.contextualized_text,
-                        model_version=embedder.model_name,
-                        standard_vector=std_v,
-                        contextual_vector=ctx_v,
-                    )
-                cache.invalidate_tenant(doc.tenant_id)
+                # Publish to live in-memory index after DB commit succeeds
+                try:
+                    idx_mgr.remove_document(doc.tenant_id, doc.id)
+                    for draft, std_v, ctx_v in zip(drafts, std_vectors, ctx_vectors, strict=True):
+                        if draft.is_parent_chunk:
+                            continue
+                        ctx_r = ctx_by_id[draft.chunk_id]
+                        idx_mgr.index_chunk(
+                            chunk_id=draft.chunk_id,
+                            tenant_id=doc.tenant_id,
+                            document_id=doc.id,
+                            original_text=draft.original_text,
+                            contextualized_text=ctx_r.contextualized_text,
+                            model_version=embedder.model_name,
+                            standard_vector=std_v,
+                            contextual_vector=ctx_v,
+                        )
+                    cache.invalidate_tenant(doc.tenant_id)
+                except Exception as pub_exc:
+                    # DB revision is already safely READY; log for outbox replay instead of falsely marking FAILED
+                    logger.error("Post-commit live index publication error for doc %s: %s", doc.id, pub_exc)
+
                 INGESTION_JOBS_TOTAL.labels(status=DocumentStatus.READY.value).inc()
-                logger.info(
-                    "Ingestion job completed",
-                    extra={"event": "ingestion_ready", "tenant_id": doc.tenant_id},
-                )
+                logger.info("Ingestion job completed", extra={"event": "ingestion_ready", "tenant_id": doc.tenant_id})
 
             except Exception as exc:
+                if committed_activation:
+                    return
                 await db.rollback()
-                # Record failure cleanly in DLQ table without marking partial version active
                 async with factory() as err_db:
                     ejob = (await err_db.execute(select(IngestionJob).where(IngestionJob.id == job_id))).scalar_one_or_none()
                     if ejob:
                         ejob.status = DocumentStatus.FAILED.value
                         ejob.error_message = str(exc)[:1000]
+                        ejob.lease_expires_at = None
                         ejob.completed_at = datetime.now(UTC)
                         ever = (
                             await err_db.execute(select(DocumentVersion).where(DocumentVersion.id == ejob.document_version_id))

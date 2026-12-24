@@ -1,4 +1,4 @@
-"""Async SQLAlchemy 2.0 database engine and session management."""
+"""Async SQLAlchemy 2.0 database engine, session management, and RLS tenant context."""
 
 from __future__ import annotations
 
@@ -70,6 +70,20 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
     return _session_factory
 
 
+async def set_tenant_context(session: AsyncSession, tenant_id: str) -> None:
+    """Apply transaction-local PostgreSQL RLS tenant setting (`SET LOCAL` equivalent).
+
+    Safe across connection pool reuse because `is_local=true` scopes the setting
+    strictly to the active transaction. Must be reapplied after commit/rollback.
+    """
+    cfg = get_settings()
+    if cfg.is_postgres or cfg.db_enforce_rls_context:
+        await session.execute(
+            text("SELECT set_config('app.current_tenant_id', :tenant_id, true)"),
+            {"tenant_id": tenant_id},
+        )
+
+
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async DB session."""
     factory = get_session_factory()
@@ -82,7 +96,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def create_all_tables() -> None:
-    """Create database schema tables (used for local dev & tests; Alembic used in prod)."""
+    """Create schema tables for local development/tests (use Alembic migrations in staging/prod)."""
     from app import models  # noqa: F401
 
     engine = get_engine()

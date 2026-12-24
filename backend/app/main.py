@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint with security headers, correlation IDs, rate limiting, and lifespan."""
+"""FastAPI application entrypoint with strict prod validation, bounded metrics labels, and security headers."""
 
 from __future__ import annotations
 
@@ -23,19 +23,31 @@ from app.services.bootstrap import seed_database
 logger = get_logger(__name__)
 
 
+def _bounded_route_label(request: Request) -> str:
+    """Use FastAPI route template instead of raw URL paths to prevent metric cardinality explosion."""
+    route = request.scope.get("route")
+    path = getattr(route, "path", None)
+    return str(path) if path else "unmatched"
+
+
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     cfg = settings_override or get_settings()
     configure_logging(cfg.log_level, cfg.log_format)
-    rate_limiter = SlidingWindowRateLimiter(max_requests=cfg.rate_limit_requests_per_minute, window_seconds=60)
+    api_limiter = SlidingWindowRateLimiter(max_requests=cfg.rate_limit_requests_per_minute, window_seconds=60)
+    auth_limiter = SlidingWindowRateLimiter(max_requests=cfg.auth_rate_limit_per_minute, window_seconds=60)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         cfg.assert_production_safe()
         init_engine(cfg)
-        await create_all_tables()
+        if cfg.db_auto_create_tables and not cfg.is_postgres:
+            await create_all_tables()
+        if cfg.enable_demo_seed:
+            factory = get_session_factory()
+            async with factory() as db:
+                await seed_database(db, cfg)
         factory = get_session_factory()
         async with factory() as db:
-            await seed_database(db, cfg)
             await get_index_manager().hydrate_from_db(db, force=True)
         logger.info("Contextual Retrieval AI Platform started (env=%s)", cfg.app_env)
         yield
@@ -43,11 +55,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=cfg.app_name,
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Modular, security-hardened Contextual Retrieval AI Platform supporting "
-            "Contextual Embeddings, Contextual BM25, Weighted RRF, Reranking, "
-            "Grounded Citations, Knowledge Graph, Structured SQL Analytics, and Ablation Evaluation."
+            "explicit-mode Contextual Embeddings, Contextual BM25, Weighted RRF, "
+            "Reranking, Exact-Excerpt Citations, Active-Revision Knowledge Graph, "
+            "Allowlisted SQL Analytics, and Reproducible Ablation Evaluation."
         ),
         lifespan=lifespan,
     )
@@ -67,10 +80,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         token = correlation_id_var.set(corr_id)
         t0 = time.perf_counter()
         try:
-            # Apply rate limiting to API endpoints (skip health probes in dev/tests if needed)
             if request.url.path.startswith(cfg.api_v1_prefix):
-                client_host = request.client.host if request.client else "unknown"
-                rate_limiter.check(f"{client_host}:{request.url.path.split('/', maxsplit=4)[-1]}")
+                client_host = (
+                    request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                    if cfg.trust_proxy_headers
+                    else ""
+                ) or (request.client.host if request.client else "unknown")
+                if "/auth/" in request.url.path:
+                    auth_limiter.check(f"auth:{client_host}")
+                else:
+                    api_limiter.check(f"api:{client_host}")
             response = await call_next(request)
         except AppError as exc:
             response = JSONResponse(
@@ -86,11 +105,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             correlation_id_var.reset(token)
 
         elapsed = time.perf_counter() - t0
-        route_label = request.url.path
-        HTTP_REQUESTS_TOTAL.labels(method=request.method, route=route_label, status_code=str(response.status_code)).inc()
-        HTTP_REQUEST_LATENCY_SECONDS.labels(method=request.method, route=route_label).observe(elapsed)
+        route_label = _bounded_route_label(request)
+        HTTP_REQUESTS_TOTAL.labels(method=request.method, route_template=route_label, status_code=str(response.status_code)).inc()
+        HTTP_REQUEST_LATENCY_SECONDS.labels(method=request.method, route_template=route_label).observe(elapsed)
 
-        # Hardened security headers
         response.headers["X-Correlation-ID"] = corr_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -118,7 +136,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def root() -> dict[str, str]:
         return {
             "service": cfg.app_name,
-            "version": "1.0.0",
+            "version": "1.1.0",
             "docs": "/docs",
             "api_prefix": cfg.api_v1_prefix,
         }

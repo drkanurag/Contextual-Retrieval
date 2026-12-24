@@ -35,6 +35,7 @@ from .entities import (
     RoleName,
     RolePermission,
     Tenant,
+    TransactionalOutboxEvent,
     User,
 )
 
@@ -75,5 +76,6 @@ __all__ = [
     "RoleName",
     "RolePermission",
     "Tenant",
+    "TransactionalOutboxEvent",
     "User",
 ]

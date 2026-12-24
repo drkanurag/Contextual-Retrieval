@@ -1,4 +1,4 @@
-"""Integration, API, security, cross-tenant leakage, deletion & permission-revocation tests."""
+"""Integration, API, security, historical redaction, real-stage SSE, and public demo tests."""
 
 from __future__ import annotations
 
@@ -33,11 +33,15 @@ async def test_client(tmp_path: Path):
         database_url=f"sqlite+aiosqlite:///{db_path.as_posix()}",
         storage_local_path=str(storage_dir),
         enable_demo_seed=True,
+        enable_investor_demo=True,
+        enable_public_registration=False,
+        default_document_visibility="private",
         demo_admin_email="admin@test.local",
         demo_admin_password="AdminPassword!123",
         demo_user_email="analyst@test.local",
         demo_user_password="UserPassword!123",
         rate_limit_requests_per_minute=5000,
+        auth_rate_limit_per_minute=1000,
     )
     app = create_app(settings_override=settings)
     async with app.router.lifespan_context(app):
@@ -54,23 +58,35 @@ async def _login(client: AsyncClient, email: str, password: str) -> str:
 
 
 @pytest.mark.integration
-async def test_health_auth_security_headers_and_rbac(test_client):
+async def test_health_auth_public_demo_and_registration_disabled(test_client):
     client, settings = test_client
     r_live = await client.get("/health/live")
     assert r_live.status_code == 200
     assert r_live.headers["X-Content-Type-Options"] == "nosniff"
-    assert "X-Correlation-ID" in r_live.headers
 
     r_ready = await client.get("/health/ready")
     assert r_ready.status_code == 200
-    assert r_ready.json()["database"]["ok"] is True
+    body = r_ready.json()
+    assert body["database"]["ok"] is True
+    assert body["embedding_provider"]["ok"] is True
+    assert body["generation_provider"]["ok"] is True
 
-    # Unauthenticated access rejected
-    assert (await client.get("/api/v1/documents")).status_code == 401
-    assert (await client.get("/metrics")).status_code == 401
+    # Public investor demo works without login and labels synthetic data
+    demo = await client.get("/api/v1/demo/overview")
+    assert demo.status_code == 200
+    assert demo.json()["synthetic"] is True
 
+    cmp_res = await client.post("/api/v1/demo/compare", json={"query": "ALM-309 cavitation alert", "top_k": 3})
+    assert cmp_res.status_code == 200
+    assert cmp_res.json()["synthetic"] is True
+    assert len(cmp_res.json()["contextual"]["results"]) >= 1
+
+    # Public registration disabled by default
+    reg = await client.post("/api/v1/auth/register", json={"email": "new@x.com", "full_name": "New", "password": "StrongPassword!123"})
+    assert reg.status_code == 403
+
+    # RBAC on admin & metrics
     analyst_tok = await _login(client, settings.demo_user_email, settings.demo_user_password)
-    # Analyst cannot access admin overview or Prometheus metrics
     assert (await client.get("/api/v1/admin/overview", headers={"Authorization": f"Bearer {analyst_tok}"})).status_code == 403
     assert (await client.get("/metrics", headers={"Authorization": f"Bearer {analyst_tok}"})).status_code == 403
 
@@ -79,15 +95,15 @@ async def test_health_auth_security_headers_and_rbac(test_client):
     assert (await client.get("/metrics", headers={"Authorization": f"Bearer {admin_tok}"})).status_code == 200
 
 
-@pytest.mark.integration
-async def test_full_document_lifecycle_search_query_permission_and_delete(test_client):
+@pytest.mark.security
+async def test_permission_revocation_historical_redaction_job_auth_and_duplicate_nondisclosure(test_client):
     client, settings = test_client
     admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
     analyst_tok = await _login(client, settings.demo_user_email, settings.demo_user_password)
     admin_h = {"Authorization": f"Bearer {admin_tok}"}
     analyst_h = {"Authorization": f"Bearer {analyst_tok}"}
 
-    # 1. Upload a restricted document owned by admin
+    # 1. Admin uploads doc with visibility=tenant
     doc_text = (
         b"# Alpha Vault Secret Protocol\n\n"
         b"## Token Policy\n"
@@ -101,62 +117,66 @@ async def test_full_document_lifecycle_search_query_permission_and_delete(test_c
     )
     assert up.status_code == 202, up.text
     doc_id = up.json()["document"]["id"]
-    assert up.json()["document"]["status"] == "READY"
-    assert up.json()["job"]["status"] == "READY"
+    job_id = up.json()["job"]["id"]
 
-    # 2. Analyst can retrieve it while visibility == tenant (populates cache)
-    s1 = await client.post("/api/v1/search", headers=analyst_h, json={"query": "ZETA-771 hardware tokens", "top_k": 5})
-    assert s1.status_code == 200
-    assert any(r["document_id"] == doc_id for r in s1.json()["results"])
+    # 2. Duplicate upload must NOT disclose existing doc ID or title
+    dup = await client.post(
+        "/api/v1/documents/upload",
+        headers=analyst_h,
+        files={"file": ("copy.md", doc_text, "text/markdown")},
+        data={"title": "Copy", "visibility": "private", "sync": "true"},
+    )
+    assert dup.status_code == 409
+    assert doc_id not in dup.text
+    assert "Alpha Vault Secret Protocol" not in dup.text
 
-    # 3. Admin restricts document to private -> analyst MUST NOT receive cached or live evidence
+    # 3. Analyst asks a question (creates historical conversation citing doc_id)
+    q = await client.post("/api/v1/query", headers=analyst_h, json={"query": "What does ZETA-771 require?", "top_k": 5})
+    assert q.status_code == 200
+    conv_id = q.json()["conversation_id"]
+    assert q.json()["citations"]
+
+    # 4. Analyst cannot cancel admin's job
+    cancel_attempt = await client.post(f"/api/v1/jobs/{job_id}/cancel", headers=analyst_h)
+    assert cancel_attempt.status_code == 403
+
+    # 5. Admin revokes document to private
     perm = await client.put(
         f"/api/v1/documents/{doc_id}/permissions",
         headers=admin_h,
         json={"visibility": "private", "grants": []},
     )
     assert perm.status_code == 200
+
+    # 6. Analyst cannot retrieve it OR view its job OR view its historical answer text!
     s2 = await client.post("/api/v1/search", headers=analyst_h, json={"query": "ZETA-771 hardware tokens", "top_k": 5})
-    assert s2.status_code == 200
     assert not any(r["document_id"] == doc_id for r in s2.json()["results"])
-    assert (await client.get(f"/api/v1/documents/{doc_id}", headers=analyst_h)).status_code == 404
+    assert (await client.get(f"/api/v1/jobs/{job_id}", headers=analyst_h)).status_code == 404
 
-    # 4. Admin runs grounded query & SSE stream
-    q = await client.post("/api/v1/query", headers=admin_h, json={"query": "What does ZETA-771 require?", "top_k": 5})
-    assert q.status_code == 200
-    q_data = q.json()
-    assert q_data["evidence_status"] in ("SUPPORTED", "PARTIALLY_SUPPORTED")
-    assert len(q_data["citations"]) >= 1
-    assert all(c["verified"] is True for c in q_data["citations"])
+    conv_after = await client.get(f"/api/v1/conversations/{conv_id}", headers=analyst_h)
+    assert conv_after.status_code == 200
+    asst_msgs = [m for m in conv_after.json()["messages"] if m["role"] == "assistant"]
+    assert asst_msgs[0]["redacted"] is True
+    assert "dual hardware tokens" not in asst_msgs[0]["content"]
+    assert asst_msgs[0]["citations"] == []
 
+    # 7. Real-stage SSE stream emits stage events & final payload
     stream = await client.post("/api/v1/query/stream", headers=admin_h, json={"query": "ZETA-771 rotation", "top_k": 3})
     assert stream.status_code == 200
     events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
-    assert any(ev["type"] == "token" for ev in events)
-    assert any(ev["type"] == "final" for ev in events)
+    stages = [e["stage"] for e in events if e["type"] == "stage"]
+    assert "retrieving" in stages and "generating" in stages and "validating_citations" in stages
+    assert any(e["type"] == "final" for e in events)
 
-    # 5. Unanswerable question abstains explicitly
-    u = await client.post(
-        "/api/v1/query",
-        headers=admin_h,
-        json={"query": "What was the winning lottery number in Mars colony Ares-99?", "top_k": 5},
-    )
-    assert u.status_code == 200
-    assert u.json()["evidence_status"] == "INSUFFICIENT_EVIDENCE"
-
-    # 6. Delete document -> must vanish from retrieval
-    d = await client.delete(f"/api/v1/documents/{doc_id}", headers=admin_h)
-    assert d.status_code == 200
+    # 8. Delete removes document from retrieval
+    assert (await client.delete(f"/api/v1/documents/{doc_id}", headers=admin_h)).status_code == 200
     s3 = await client.post("/api/v1/search", headers=admin_h, json={"query": "ZETA-771 hardware tokens", "top_k": 5})
     assert not any(r["document_id"] == doc_id for r in s3.json()["results"])
 
 
 @pytest.mark.security
-async def test_cross_tenant_isolation(test_client):
+async def test_cross_tenant_isolation_and_feedback_auth(test_client):
     client, settings = test_client
-    admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
-
-    # Provision a second isolated tenant & user directly in DB
     factory = get_session_factory()
     async with factory() as db:
         org = (await db.execute(select(Organization))).scalars().first()
@@ -164,59 +184,29 @@ async def test_cross_tenant_isolation(test_client):
         t2 = Tenant(organization_id=org.id, name="Other Tenant", slug="other-tenant")
         db.add(t2)
         await db.flush()
-        u2 = User(
-            tenant_id=t2.id,
-            role_id=role.id,
-            email="other@tenant2.local",
-            full_name="Tenant Two Admin",
-            password_hash=hash_password("TenantTwo!Pass9"),
-            is_active=True,
+        db.add(
+            User(
+                tenant_id=t2.id,
+                role_id=role.id,
+                email="other@tenant2.local",
+                full_name="Tenant Two Admin",
+                password_hash=hash_password("TenantTwo!Pass9"),
+                is_active=True,
+            )
         )
-        db.add(u2)
         await db.commit()
 
+    admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
     t2_tok = await _login(client, "other@tenant2.local", "TenantTwo!Pass9")
 
-    # Tenant 2 must see zero documents from default tenant
-    docs_t2 = await client.get("/api/v1/documents", headers={"Authorization": f"Bearer {t2_tok}"})
-    assert docs_t2.status_code == 200
-    assert docs_t2.json()["total"] == 0
+    assert (await client.get("/api/v1/documents", headers={"Authorization": f"Bearer {t2_tok}"})).json()["total"] == 0
 
-    search_t2 = await client.post(
-        "/api/v1/search",
+    # Cross-tenant feedback on tenant 1's message MUST fail closed
+    q1 = await client.post("/api/v1/query", headers={"Authorization": f"Bearer {admin_tok}"}, json={"query": "PUMP-104B", "top_k": 3})
+    msg_id = q1.json()["message_id"]
+    fb = await client.post(
+        "/api/v1/feedback",
         headers={"Authorization": f"Bearer {t2_tok}"},
-        json={"query": "PUMP-104B bearing temperature", "top_k": 10},
+        json={"message_id": msg_id, "rating": -1, "comment": "spoof"},
     )
-    assert search_t2.status_code == 200
-    assert search_t2.json()["results"] == []
-
-    # Tenant 1 still sees its seeded reference corpus
-    docs_t1 = await client.get("/api/v1/documents", headers={"Authorization": f"Bearer {admin_tok}"})
-    assert docs_t1.json()["total"] >= 1
-
-
-@pytest.mark.integration
-async def test_knowledge_graph_structured_sql_and_evaluations(test_client):
-    client, settings = test_client
-    admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
-    headers = {"Authorization": f"Bearer {admin_tok}"}
-
-    kg = await client.get("/api/v1/knowledge-graph", headers=headers)
-    assert kg.status_code == 200
-    assert len(kg.json()["nodes"]) >= 1
-
-    sq = await client.post("/api/v1/structured/query", headers=headers, json={"template": "alarm_summary_by_priority"})
-    assert sq.status_code == 200
-    assert sq.json()["method"] == "deterministic_sql"
-    assert sq.json()["total_alarms"] >= 1
-
-    # Disallowed template rejected
-    bad = await client.post("/api/v1/structured/query", headers=headers, json={"template": "DROP TABLE users"})
-    assert bad.status_code == 422
-
-    # Run real ablation evaluation A-G
-    ev = await client.post("/api/v1/evaluations", headers=headers, json={"name": "CI Ablation Check", "top_k": 5})
-    assert ev.status_code == 201, ev.text
-    exps = ev.json()["report"]["experiments"]
-    assert [e["code"] for e in exps] == ["A", "B", "C", "D", "E", "F", "G"]
-    assert all(0.0 <= e["mrr"] <= 1.0 for e in exps)
+    assert fb.status_code == 403

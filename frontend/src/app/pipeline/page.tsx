@@ -2,10 +2,11 @@
 
 import React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { XCircle, AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, RefreshCw, XCircle } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import type { JobSummary } from "@/lib/types";
 import { StatusBadge } from "@/components/StatusBadge";
+import { useAuth } from "@/components/Providers";
 
 interface FailureItem {
   id: string;
@@ -20,20 +21,31 @@ interface FailureItem {
 }
 
 export default function PipelinePage() {
+  const { user } = useAuth();
   const qc = useQueryClient();
+
   const { data: jobs = [], isLoading, refetch } = useQuery({
-    queryKey: ["jobs"],
+    queryKey: ["jobs", user?.id],
     queryFn: () => apiFetch<JobSummary[]>("/jobs"),
-    refetchInterval: 5000,
+    enabled: Boolean(user),
+    // Adaptive polling: poll ONLY when at least one authorized job is actively processing
+    refetchInterval: (query) => {
+      const list = query.state.data || [];
+      const hasActive = list.some((j) => !["READY", "FAILED", "CANCELLED"].includes(j.status));
+      return hasActive ? 3000 : false;
+    },
+    refetchIntervalInBackground: false,
   });
+
   const { data: failures = [] } = useQuery({
-    queryKey: ["job-failures"],
+    queryKey: ["job-failures", user?.id],
     queryFn: () => apiFetch<FailureItem[]>("/jobs-failures"),
+    enabled: Boolean(user),
   });
 
   const cancelJob = async (id: string) => {
     await apiFetch(`/jobs/${id}/cancel`, { method: "POST" });
-    qc.invalidateQueries({ queryKey: ["jobs"] });
+    qc.invalidateQueries({ queryKey: ["jobs", user?.id] });
   };
 
   return (
@@ -42,7 +54,7 @@ export default function PipelinePage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Ingestion Pipeline Monitor</h1>
           <p className="text-sm text-[var(--text-muted)]">
-            Lifecycle tracking: UPLOADED → VALIDATING → PARSING → CHUNKING → CONTEXTUALIZING → EMBEDDING → INDEXING → READY.
+            Adaptive monitoring scoped to your authorized documents. Polling stops automatically when idle.
           </p>
         </div>
         <button onClick={() => refetch()} className="btn-secondary inline-flex items-center gap-1.5 text-xs">
@@ -54,7 +66,7 @@ export default function PipelinePage() {
         {isLoading ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">Loading jobs…</div>
         ) : jobs.length === 0 ? (
-          <div className="p-8 text-center text-sm text-[var(--text-muted)]">No ingestion jobs recorded.</div>
+          <div className="p-8 text-center text-sm text-[var(--text-muted)]">No authorized ingestion jobs recorded.</div>
         ) : (
           <table className="w-full text-xs text-left">
             <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] uppercase">
@@ -79,29 +91,17 @@ export default function PipelinePage() {
                     <td className="px-4 py-3"><StatusBadge status={j.status} /></td>
                     <td className="px-4 py-3 w-40">
                       <div className="h-2 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
-                        <div
-                          className="h-full bg-brand-600 transition-all"
-                          style={{ width: `${Math.round(j.stage_progress * 100)}%` }}
-                        />
+                        <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${Math.round(j.stage_progress * 100)}%` }} />
                       </div>
-                      <span className="text-[10px] text-[var(--text-muted)] tabular-nums">
-                        {Math.round(j.stage_progress * 100)}%
-                      </span>
+                      <span className="text-[10px] text-[var(--text-muted)] tabular-nums">{Math.round(j.stage_progress * 100)}%</span>
                     </td>
-                    <td className="px-4 py-3 tabular-nums">
-                      {j.attempts}/{j.max_attempts}
-                    </td>
+                    <td className="px-4 py-3 tabular-nums">{j.attempts}/{j.max_attempts}</td>
                     <td className="px-4 py-3 font-mono text-[10px] text-[var(--text-muted)]">
-                      {Object.entries(j.stage_timings || {})
-                        .map(([k, v]) => `${k.replace(/_ms$/, "")}:${v.toFixed(1)}`)
-                        .join(" · ") || "—"}
+                      {Object.entries(j.stage_timings || {}).map(([k, v]) => `${k.replace(/_ms$/, "")}:${v.toFixed(1)}`).join(" · ") || "—"}
                     </td>
                     <td className="px-4 py-3 text-right">
                       {active ? (
-                        <button
-                          onClick={() => cancelJob(j.id)}
-                          className="text-rose-600 hover:underline inline-flex items-center gap-1"
-                        >
+                        <button onClick={() => cancelJob(j.id)} className="text-rose-600 hover:underline inline-flex items-center gap-1">
                           <XCircle className="h-3.5 w-3.5" /> Cancel
                         </button>
                       ) : (
@@ -119,7 +119,7 @@ export default function PipelinePage() {
       <section className="card p-5 space-y-3">
         <h2 className="text-sm font-semibold flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 text-orange-500" />
-          Dead-Letter Queue / Ingestion Failures ({failures.length})
+          Authorized Dead-Letter Queue / Failures ({failures.length})
         </h2>
         {failures.length === 0 ? (
           <p className="text-xs text-[var(--text-muted)]">No quarantined or failed ingestion events.</p>

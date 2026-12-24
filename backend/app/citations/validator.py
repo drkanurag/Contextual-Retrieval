@@ -1,4 +1,4 @@
-"""Strict citation verification against authorized retrieval outputs."""
+"""Strict exact-excerpt citation verification against authorized retrieval outputs."""
 
 from __future__ import annotations
 
@@ -33,30 +33,40 @@ class VerifiedCitation:
     section: str
     original_excerpt: str
     source_location: str
+    identity_valid: bool
+    excerpt_valid: bool
+    claim_support_score: float
     verified: bool
 
 
-def _excerpt_supported(excerpt: str, original_text: str) -> bool:
-    if not excerpt.strip():
-        return False
-    norm_e = re.sub(r"\s+", " ", excerpt.strip().lower())
-    norm_o = re.sub(r"\s+", " ", original_text.strip().lower())
-    if norm_e in norm_o:
-        return True
-    e_tokens = {w for w in re.findall(r"[a-z0-9_]{3,}", norm_e)}
-    o_tokens = {w for w in re.findall(r"[a-z0-9_]{3,}", norm_o)}
-    if not e_tokens:
-        return False
-    return (len(e_tokens & o_tokens) / len(e_tokens)) >= 0.6
+def normalize_excerpt(value: str) -> str:
+    """Normalize whitespace and case for deterministic exact-substring citation matching."""
+    return re.sub(r"\s+", " ", value.strip()).casefold()
+
+
+def excerpt_supported(excerpt: str, source: str) -> bool:
+    """Return True only if the normalized excerpt appears verbatim inside the source text."""
+    normalized = normalize_excerpt(excerpt)
+    return bool(normalized) and (normalized in normalize_excerpt(source))
+
+
+def compute_claim_support(claim: str, source: str) -> float:
+    """Measure lexical content-term grounding of a sentence against a source passage."""
+    c_toks = {w for w in re.findall(r"[a-z0-9_.\-]{3,}", claim.casefold())}
+    s_toks = {w for w in re.findall(r"[a-z0-9_.\-]{3,}", source.casefold())}
+    if not c_toks:
+        return 0.0
+    return round(len(c_toks & s_toks) / len(c_toks), 4)
 
 
 def validate_citations(
     raw_citations: list[dict],
     authorized_sources: list[AssembledSource],
 ) -> tuple[list[VerifiedCitation], list[str]]:
-    """Verify every cited source_id exists, matches authorized version, and aligns with original text.
+    """Strictly verify every citation's source identity, version, and verbatim excerpt.
 
-    Returns `(verified_citations, rejected_reasons)`.
+    Never converts an invalid or missing excerpt into a verified citation by
+    silently substituting unrelated source text.
     """
     source_map = {src.source_id: src for src in authorized_sources}
     verified: list[VerifiedCitation] = []
@@ -71,21 +81,24 @@ def validate_citations(
         if sid in seen_ids:
             continue
         src = source_map[sid]
+
         claimed_doc = raw.get("document_id")
         if claimed_doc and str(claimed_doc) != src.document_id:
             rejected.append(f"Citation '{sid}' document_id mismatch.")
             continue
+
         claimed_ver = raw.get("document_version")
         if claimed_ver is not None and int(claimed_ver) != src.document_version:
             rejected.append(f"Citation '{sid}' document_version mismatch.")
             continue
 
         excerpt = str(raw.get("original_excerpt") or "").strip()
-        if not excerpt or not _excerpt_supported(excerpt, src.original_text):
-            # Fall back to verified leading snippet of the authorized original passage
-            excerpt = src.original_text[:280].strip()
+        if not excerpt_supported(excerpt, src.original_text):
+            rejected.append(f"Citation '{sid}' excerpt is not an exact substring of the authorized source.")
+            continue
 
         seen_ids.add(sid)
+        support = compute_claim_support(excerpt, src.original_text)
         verified.append(
             VerifiedCitation(
                 source_id=src.source_id,
@@ -97,6 +110,9 @@ def validate_citations(
                 section=src.section,
                 original_excerpt=excerpt,
                 source_location=src.source_location,
+                identity_valid=True,
+                excerpt_valid=True,
+                claim_support_score=support,
                 verified=True,
             )
         )

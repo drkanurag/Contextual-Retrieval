@@ -1,4 +1,4 @@
-"""Weighted Reciprocal Rank Fusion and authorization-scoped Hybrid Retrieval."""
+"""Weighted Reciprocal Rank Fusion and explicit-mode authorization-scoped Hybrid Retrieval."""
 
 from __future__ import annotations
 
@@ -13,6 +13,15 @@ from app.embeddings.providers import EmbeddingProvider
 from app.indexing.manager import IndexManager
 from app.retrieval.query_processor import ProcessedQuery, QueryIntent
 
+VALID_MODES: frozenset[str] = frozenset({
+    "dense",
+    "bm25",
+    "hybrid",
+    "contextual_dense",
+    "contextual_bm25",
+    "contextual_hybrid",
+})
+
 
 def reciprocal_rank_fusion(
     ranked_lists: Sequence[Sequence[str]],
@@ -21,8 +30,8 @@ def reciprocal_rank_fusion(
 ) -> list[tuple[str, float]]:
     """Deterministic Weighted Reciprocal Rank Fusion.
 
-    Matches the reference specification: validates k > 0, weight count, finiteness,
-    non-negativity, deduplicates within each list, and breaks ties by `str(doc_id)`.
+    Validates k > 0, weight count, finiteness, non-negativity, deduplicates within
+    each list, skips zero-weight lists, and breaks ties by `str(doc_id)`.
     """
     if k <= 0:
         raise ValueError("k must be positive")
@@ -39,6 +48,8 @@ def reciprocal_rank_fusion(
     scores: dict[str, float] = defaultdict(float)
 
     for documents, weight in zip(ranked_lists, weights, strict=True):
+        if weight == 0.0:
+            continue
         seen: set[str] = set()
         for rank, document_id in enumerate(documents, start=1):
             if document_id in seen:
@@ -69,6 +80,7 @@ class HybridRetrievalResult:
     dense_count: int
     bm25_count: int
     mode: str
+    used_contextual_index: bool
 
 
 async def run_hybrid_retrieval(
@@ -82,26 +94,54 @@ async def run_hybrid_retrieval(
     dense_weight: float = 0.55,
     bm25_weight: float = 0.45,
     rrf_k: int = 60,
-    use_contextual: bool = True,
-    mode: str = "contextual_hybrid",  # dense | bm25 | hybrid | contextual_dense | contextual_bm25 | contextual_hybrid
+    min_dense_similarity: float = 0.01,
+    min_score_threshold: float = 0.0,
+    mode: str = "contextual_hybrid",
 ) -> HybridRetrievalResult:
-    """Execute authorization-scoped dense and/or BM25 retrieval in parallel and fuse with RRF."""
+    """Execute explicit-mode authorization-scoped dense and/or BM25 retrieval in parallel.
+
+    `mode` unambiguously selects both the retrieval branches and the index family:
+    - `dense`, `bm25`, `hybrid` -> standard (`original_text`) indexes ONLY.
+    - `contextual_dense`, `contextual_bm25`, `contextual_hybrid` -> contextualized indexes ONLY.
+    """
+    if mode not in VALID_MODES:
+        raise ValueError(f"Unsupported retrieval mode: {mode!r}. Expected one of {sorted(VALID_MODES)}")
+
+    if not isfinite(dense_weight) or dense_weight < 0 or not isfinite(bm25_weight) or bm25_weight < 0:
+        raise ValueError("Retrieval weights must be finite and non-negative.")
+
+    use_dense = mode in ("dense", "hybrid", "contextual_dense", "contextual_hybrid")
+    use_bm25 = mode in ("bm25", "hybrid", "contextual_bm25", "contextual_hybrid")
+    ctx_flag = mode.startswith("contextual_")
+
+    active_dw = dense_weight if use_dense else 0.0
+    active_bw = bm25_weight if use_bm25 else 0.0
+    # Ensure single-branch modes always run even if caller passed 0 for the active branch
+    if use_dense and not use_bm25 and active_dw == 0.0:
+        active_dw = 1.0
+    if use_bm25 and not use_dense and active_bw == 0.0:
+        active_bw = 1.0
+    if use_dense and use_bm25 and active_dw == 0.0 and active_bw == 0.0:
+        raise ValueError("Hybrid retrieval requires at least one positively weighted active branch.")
+
     if not authorized_doc_ids:
-        return HybridRetrievalResult(candidates=[], stage_latencies_ms={}, dense_count=0, bm25_count=0, mode=mode)
+        return HybridRetrievalResult(
+            candidates=[],
+            stage_latencies_ms={},
+            dense_count=0,
+            bm25_count=0,
+            mode=mode,
+            used_contextual_index=ctx_flag,
+        )
 
     stage_ms: dict[str, float] = {}
     pool_k = max(top_k * 3, 30)
 
-    # Adaptive slight boost to BM25 for exact-identifier lookups
-    eff_dense_w = dense_weight
-    eff_bm25_w = bm25_weight
-    if processed_query.intent == QueryIntent.EXACT_KEYWORD_LOOKUP:
-        eff_dense_w = max(0.25, dense_weight * 0.7)
-        eff_bm25_w = bm25_weight * 1.4
-
-    use_dense = mode in ("dense", "hybrid", "contextual_dense", "contextual_hybrid")
-    use_bm25 = mode in ("bm25", "hybrid", "contextual_bm25", "contextual_hybrid")
-    ctx_flag = use_contextual if mode in ("hybrid", "dense", "bm25") else mode.startswith("contextual_")
+    eff_dense_w = active_dw
+    eff_bm25_w = active_bw
+    if use_dense and use_bm25 and processed_query.intent == QueryIntent.EXACT_KEYWORD_LOOKUP:
+        eff_dense_w = max(0.0, active_dw * 0.7)
+        eff_bm25_w = active_bw * 1.4
 
     vec_idx = index_manager.vector_contextual if ctx_flag else index_manager.vector_standard
     bm25_idx = index_manager.bm25_contextual if ctx_flag else index_manager.bm25_standard
@@ -116,6 +156,7 @@ async def run_hybrid_retrieval(
             authorized_doc_ids=authorized_doc_ids,
             model_version=embedding_provider.model_name,
             top_k=pool_k,
+            min_score=min_dense_similarity,
         )
         return hits, (time.perf_counter() - t0) * 1000.0
 
@@ -132,11 +173,10 @@ async def run_hybrid_retrieval(
 
     dense_hits = []
     bm25_hits = []
-
     tasks = []
-    if use_dense:
+    if use_dense and eff_dense_w > 0:
         tasks.append(("dense", _dense_branch()))
-    if use_bm25:
+    if use_bm25 and eff_bm25_w > 0:
         tasks.append(("bm25", _bm25_branch()))
 
     results = await asyncio.gather(*(coro for _, coro in tasks))
@@ -153,23 +193,30 @@ async def run_hybrid_retrieval(
 
     ranked_lists: list[list[str]] = []
     weights: list[float] = []
-    if use_dense and dense_hits:
+    if dense_hits and eff_dense_w > 0:
         ranked_lists.append([h.chunk_id for h in dense_hits])
         weights.append(eff_dense_w)
-    if use_bm25 and bm25_hits:
+    if bm25_hits and eff_bm25_w > 0:
         ranked_lists.append([h.chunk_id for h in bm25_hits])
         weights.append(eff_bm25_w)
 
     if not ranked_lists:
         return HybridRetrievalResult(
-            candidates=[], stage_latencies_ms=stage_ms, dense_count=len(dense_hits), bm25_count=len(bm25_hits), mode=mode
+            candidates=[],
+            stage_latencies_ms=stage_ms,
+            dense_count=len(dense_hits),
+            bm25_count=len(bm25_hits),
+            mode=mode,
+            used_contextual_index=ctx_flag,
         )
 
     fused = reciprocal_rank_fusion(ranked_lists, weights=weights, k=rrf_k)
     stage_ms["rrf_ms"] = round((time.perf_counter() - t_fuse) * 1000.0, 3)
 
     candidates: list[FusedCandidate] = []
-    for rank, (cid, rrf_score) in enumerate(fused[:top_k], start=1):
+    for cid, rrf_score in fused:
+        if rrf_score < min_score_threshold:
+            continue
         dh = dense_map.get(cid)
         bh = bm25_map.get(cid)
         candidates.append(
@@ -180,10 +227,12 @@ async def run_hybrid_retrieval(
                 bm25_rank=bh.rank if bh else None,
                 bm25_score=bh.score if bh else None,
                 rrf_score=round(rrf_score, 6),
-                final_rank=rank,
+                final_rank=len(candidates) + 1,
                 matched_terms=bh.matched_terms if bh else [],
             )
         )
+        if len(candidates) >= top_k:
+            break
 
     return HybridRetrievalResult(
         candidates=candidates,
@@ -191,4 +240,5 @@ async def run_hybrid_retrieval(
         dense_count=len(dense_hits),
         bm25_count=len(bm25_hits),
         mode=mode,
+        used_contextual_index=ctx_flag,
     )

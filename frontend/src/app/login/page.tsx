@@ -30,7 +30,7 @@ export default function LoginPage() {
         body: JSON.stringify(body),
       });
       login(res);
-      router.push("/");
+      router.push("/workspace");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed.");
     } finally {

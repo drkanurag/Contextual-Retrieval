@@ -1,4 +1,4 @@
-"""Configurable chunking framework supporting 12 strategies and deterministic SHA-256 IDs."""
+"""Configurable chunking framework with exact cursor-tracked provenance and deterministic IDs."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from app.core.exceptions import UnsupportedFeatureError
 from app.core.hashing import create_chunk_id, sha256_text
 from app.parsing.parsers import ParsedDocument, ParsedSection
 from app.security.guards import detect_prompt_injection
@@ -45,6 +46,7 @@ class ChunkDraft:
     token_count: int
     language: str
     content_hash: str
+    is_parent_chunk: bool = False
     contains_prompt_injection_signal: bool = False
     extra_meta: dict = field(default_factory=dict)
 
@@ -53,7 +55,6 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9#\"'(])")
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast deterministic token estimate (~1.3x whitespace words or chars/4)."""
     words = text.split()
     if not words:
         return 0
@@ -100,7 +101,6 @@ def _split_sentences_grouped(text: str, target_chars: int, overlap_chars: int) -
     for s in sents:
         if cur and cur_len + len(s) + 1 > target_chars:
             chunks.append(" ".join(cur).strip())
-            # carry tail overlap
             overlap_buf: list[str] = []
             ol_len = 0
             for prev in reversed(cur):
@@ -127,7 +127,7 @@ def _split_paragraphs_grouped(text: str, target_chars: int) -> list[str]:
             chunks.append("\n\n".join(cur).strip())
             cur = []
             cur_len = 0
-        # Preserve table headers when splitting oversized tables
+        # Preserve table header row across split chunks
         if len(p) > target_chars and "|" in p and "\n" in p:
             lines = p.split("\n")
             header = lines[0]
@@ -179,7 +179,6 @@ def _split_recursive(text: str, target_chars: int, overlap_chars: int) -> list[s
 
 
 def _split_semantic(text: str, target_chars: int) -> list[str]:
-    """Lightweight lexical-shift semantic splitter detecting topic transitions via Jaccard drop."""
     sents = _split_sentences(text)
     if len(sents) <= 2:
         return _split_sentences_grouped(text, target_chars, 0)
@@ -233,8 +232,11 @@ def _chunk_section(section: ParsedSection, strategy: ChunkingStrategy, size: int
     if strategy == ChunkingStrategy.PARENT_CHILD:
         return _split_sentences_grouped(text, max(160, size // 2), max(24, overlap // 2))
     if strategy == ChunkingStrategy.LATE_CHUNKING:
-        return _split_sentences_grouped(text, size, overlap)
-    # Default: structure_aware (preserves table headers, headings, and paragraph boundaries)
+        # Refuse to silently spoof true token-level late chunking with sentence splitting
+        raise UnsupportedFeatureError(
+            "True late chunking requires a long-context token-pooling embedding model (e.g., Jina v3 late chunking). "
+            "Select another strategy such as 'structure_aware', 'parent_child', or 'semantic'."
+        )
     return _split_paragraphs_grouped(text, size)
 
 
@@ -249,38 +251,75 @@ def chunk_document(
     chunk_size: int = 512,
     chunk_overlap: int = 64,
 ) -> list[ChunkDraft]:
-    """Chunk a parsed document with deterministic SHA-256 IDs and full provenance."""
+    """Chunk a parsed document with deterministic IDs, monotonic offsets, and real parent chunks."""
     strat = ChunkingStrategy(strategy) if not isinstance(strategy, ChunkingStrategy) else strategy
     safe_size = max(64, int(chunk_size))
     safe_overlap = max(0, min(int(chunk_overlap), safe_size - 16))
 
     drafts: list[ChunkDraft] = []
     pos = 0
-    cursor_search = 0
     full_text = parsed.full_text
+    section_cursor = 0
 
     sections = parsed.sections or [
         ParsedSection(heading="Document Content", level=1, page_number=1, content=full_text, order_index=0)
     ]
 
     for section in sections:
+        sec_text = section.content.strip()
+        if not sec_text:
+            continue
+        sec_start = full_text.find(sec_text[:60], section_cursor)
+        if sec_start == -1:
+            sec_start = section_cursor
+        sec_end = min(len(full_text), sec_start + len(sec_text))
+        section_cursor = sec_start
+
         parent_id: str | None = None
         if strat in (ChunkingStrategy.PARENT_CHILD, ChunkingStrategy.HIERARCHICAL):
-            parent_text = section.content.strip()
-            if parent_text:
-                parent_id = create_chunk_id(document_id, document_version, 100000 + section.order_index, parent_text)
+            parent_id = create_chunk_id(document_id, document_version, 100000 + section.order_index, sec_text)
+            inj_p, _ = detect_prompt_injection(sec_text)
+            drafts.append(
+                ChunkDraft(
+                    chunk_id=parent_id,
+                    document_id=document_id,
+                    document_version=document_version,
+                    tenant_id=tenant_id,
+                    source_id=source_id,
+                    parent_chunk_id=None,
+                    document_title=parsed.title,
+                    section_heading=section.heading,
+                    page_number=section.page_number,
+                    source_location=f"page {section.page_number}, section '{section.heading}', chars {sec_start}-{sec_end} (parent)",
+                    character_start=sec_start,
+                    character_end=sec_end,
+                    chunk_position=pos,
+                    original_text=sec_text,
+                    token_count=estimate_tokens(sec_text),
+                    language=parsed.language,
+                    content_hash=sha256_text(sec_text),
+                    is_parent_chunk=True,
+                    contains_prompt_injection_signal=inj_p,
+                    extra_meta={"strategy": strat.value, "role": "parent"},
+                )
+            )
+            pos += 1
 
         piece_texts = _chunk_section(section, strat, safe_size, safe_overlap)
+        local_cursor = 0
         for piece in piece_texts:
             clean = piece.strip()
             if not clean:
                 continue
-            found_at = full_text.find(clean[:80], cursor_search)
-            if found_at == -1:
-                found_at = full_text.find(clean[:40])
-            char_start = max(0, found_at)
-            char_end = min(len(full_text), char_start + len(clean))
-            cursor_search = char_start + max(1, len(clean) // 2)
+            # Strictly advance within this section's slice to handle repeated paragraphs accurately
+            rel_start = sec_text.find(clean, local_cursor)
+            if rel_start == -1:
+                rel_start = sec_text.find(clean[:40], local_cursor)
+            if rel_start == -1:
+                rel_start = local_cursor
+            char_start = sec_start + rel_start
+            char_end = min(sec_end, char_start + len(clean))
+            local_cursor = rel_start + max(1, len(clean) - safe_overlap)
 
             cid = create_chunk_id(document_id, document_version, pos, clean)
             inj_flag, _ = detect_prompt_injection(clean)
@@ -303,13 +342,13 @@ def chunk_document(
                     token_count=estimate_tokens(clean),
                     language=parsed.language,
                     content_hash=sha256_text(clean),
+                    is_parent_chunk=False,
                     contains_prompt_injection_signal=inj_flag,
-                    extra_meta={
-                        "strategy": strat.value,
-                        "late_chunking_document_span": strat == ChunkingStrategy.LATE_CHUNKING,
-                    },
+                    extra_meta={"strategy": strat.value, "role": "child" if parent_id else "leaf"},
                 )
             )
             pos += 1
+
+        section_cursor = max(section_cursor, sec_end)
 
     return drafts

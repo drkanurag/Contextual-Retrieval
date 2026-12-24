@@ -1,4 +1,4 @@
-"""Model-agnostic embedding provider interfaces and implementations."""
+"""Model-agnostic embedding provider interfaces with strict, honest provider selection."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./]*")
 
 
 class EmbeddingProvider(Protocol):
+    provider_name: str
     model_name: str
     dimension: int
 
@@ -29,6 +30,7 @@ class EmbeddingProvider(Protocol):
 class ContextualEmbeddingProvider(Protocol):
     """Separate interface for native document-level contextualized embeddings (e.g., Voyage Context)."""
 
+    provider_name: str
     model_name: str
     dimension: int
 
@@ -62,11 +64,12 @@ def validate_vectors(vectors: list[list[float]], expected_dim: int) -> list[list
 class LocalHashedEmbeddingProvider:
     """Deterministic zero-API local embedding provider using signed feature hashing.
 
-    Combines exact identifier/word tokens, word bigrams, and character 3-5 n-grams
-    with sublinear TF weighting and L2 normalization. Ideal for reproducible local
-    dev, CI, and structural ablation testing. NOT a substitute for neural dense
-    embeddings (e.g., BGE-M3 or Voyage Context) on deep paraphrase benchmarks.
+    Combines exact identifier/word tokens, word bigrams, and character 4-grams
+    with sublinear TF weighting and L2 normalization. Suitable for reproducible
+    local dev and CI — NOT a semantic substitute for neural embeddings.
     """
+
+    provider_name = "local_hashed"
 
     def __init__(self, model_name: str = "local-hashed-ngram-v1", dimension: int = 384) -> None:
         self.model_name = model_name
@@ -85,7 +88,6 @@ class LocalHashedEmbeddingProvider:
         if not raw_tokens:
             return vec.tolist()
 
-        # Exact tokens (preserving case/IDs slightly higher) + lowercased unigrams
         counts: dict[str, float] = {}
         lower_tokens: list[str] = []
         for tok in raw_tokens:
@@ -93,15 +95,12 @@ class LocalHashedEmbeddingProvider:
             lower_tokens.append(low)
             counts[f"w:{low}"] = counts.get(f"w:{low}", 0.0) + 1.0
             if any(ch.isdigit() for ch in tok) or ("-" in tok) or ("_" in tok):
-                # Boost technical codes, equipment IDs, ticket numbers
                 counts[f"id:{low}"] = counts.get(f"id:{low}", 0.0) + 1.8
 
-        # Bigrams capture local phrase meaning
         for i in range(len(lower_tokens) - 1):
             bg = f"b:{lower_tokens[i]}_{lower_tokens[i + 1]}"
             counts[bg] = counts.get(bg, 0.0) + 0.7
 
-        # Character 4-grams provide morphological / typo robustness
         for low in lower_tokens[:256]:
             if len(low) >= 4:
                 padded = f"<{low}>"
@@ -125,9 +124,13 @@ class LocalHashedEmbeddingProvider:
 
 
 class OpenAICompatibleEmbeddingProvider:
-    """Optional cloud/self-hosted OpenAI-compatible `/embeddings` provider."""
+    """OpenAI-compatible `/embeddings` provider."""
+
+    provider_name = "openai_compatible"
 
     def __init__(self, settings: Settings) -> None:
+        if not settings.openai_api_key:
+            raise ExternalProviderError("OPENAI_API_KEY is required for openai_compatible embeddings.")
         self.model_name = settings.embedding_model_name
         self.dimension = settings.embedding_dimension
         self.api_key = settings.openai_api_key
@@ -144,25 +147,75 @@ class OpenAICompatibleEmbeddingProvider:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise ExternalProviderError(f"Embedding provider request failed: {exc}") from exc
+            raise ExternalProviderError(f"OpenAI-compatible embedding call failed: {exc}") from exc
         vectors = [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
-        if vectors:
-            self.dimension = len(vectors[0])
         return validate_vectors(vectors, self.dimension)
 
     def embed_query(self, query: str) -> list[float]:
         return self.embed_documents([query])[0]
 
 
-class SentenceTransformersProvider:
-    """Optional self-hosted BGE-M3 / SentenceTransformers provider (requires `neural` extra)."""
+class JinaEmbeddingProvider:
+    """Jina Embeddings API adapter (`https://api.jina.ai/v1/embeddings`)."""
+
+    provider_name = "jina"
 
     def __init__(self, settings: Settings) -> None:
-        from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+        if not settings.jina_api_key:
+            raise ExternalProviderError("JINA_API_KEY is required for jina embeddings.")
+        self.model_name = settings.embedding_model_name or "jina-embeddings-v3"
+        self.dimension = settings.embedding_dimension
+        self.api_key = settings.jina_api_key
+
+    def _call(self, texts: Sequence[str], task: str) -> list[list[float]]:
+        if not texts:
+            return []
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": self.model_name,
+            "task": task,
+            "dimensions": self.dimension,
+            "input": list(texts),
+        }
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post("https://api.jina.ai/v1/embeddings", headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            raise ExternalProviderError(f"Jina embedding call failed: {exc}") from exc
+        vectors = [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
+        return validate_vectors(vectors, self.dimension)
+
+    def embed_documents(self, documents: Sequence[str]) -> list[list[float]]:
+        return self._call(documents, task="retrieval.passage")
+
+    def embed_query(self, query: str) -> list[float]:
+        return self._call([query], task="retrieval.query")[0]
+
+
+class SentenceTransformersProvider:
+    """Self-hosted BGE-M3 / SentenceTransformers provider (requires `neural` extra)."""
+
+    provider_name = "sentence_transformers"
+
+    def __init__(self, settings: Settings) -> None:
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ExternalProviderError(
+                "sentence-transformers package is not installed. Install with `pip install '.[neural]'`."
+            ) from exc
 
         self.model_name = settings.embedding_model_name
         self._model = SentenceTransformer(self.model_name)
-        self.dimension = int(self._model.get_sentence_embedding_dimension())
+        detected = int(self._model.get_sentence_embedding_dimension())
+        if settings.embedding_dimension and detected != settings.embedding_dimension:
+            raise ValidationAppError(
+                f"Configured EMBEDDING_DIMENSION ({settings.embedding_dimension}) does not match "
+                f"model '{self.model_name}' dimension ({detected})."
+            )
+        self.dimension = detected
 
     def embed_documents(self, documents: Sequence[str]) -> list[list[float]]:
         if not documents:
@@ -176,9 +229,13 @@ class SentenceTransformersProvider:
 
 
 class VoyageContextualEmbeddingAdapter:
-    """Adapter for Voyage native contextualized chunk embeddings (`voyage-context-3/4` API)."""
+    """Voyage native document-level contextualized chunk embeddings adapter."""
+
+    provider_name = "voyage"
 
     def __init__(self, settings: Settings) -> None:
+        if not settings.voyage_api_key:
+            raise ExternalProviderError("VOYAGE_API_KEY is required for voyage contextual embeddings.")
         self.model_name = settings.embedding_model_name
         self.dimension = settings.embedding_dimension
         self.api_key = settings.voyage_api_key
@@ -190,15 +247,15 @@ class VoyageContextualEmbeddingAdapter:
         payload = {"inputs": [list(ordered_chunks)], "model": self.model_name, "input_type": "document"}
         try:
             with httpx.Client(timeout=45.0) as client:
-                resp = client.post("https://api.voyageai.com/v1/contextualizedembeddings", headers=headers, json=payload)
+                resp = client.post(
+                    "https://api.voyageai.com/v1/contextualizedembeddings", headers=headers, json=payload
+                )
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
             raise ExternalProviderError(f"Voyage contextual embedding call failed: {exc}") from exc
         doc_embeddings = data["data"][0]["data"]
         vectors = [item["embedding"] for item in sorted(doc_embeddings, key=lambda x: x["index"])]
-        if vectors:
-            self.dimension = len(vectors[0])
         return validate_vectors(vectors, self.dimension)
 
     def embed_documents(self, documents: Sequence[str]) -> list[list[float]]:
@@ -209,35 +266,50 @@ class VoyageContextualEmbeddingAdapter:
         payload = {"inputs": [[query]], "model": self.model_name, "input_type": "query"}
         try:
             with httpx.Client(timeout=30.0) as client:
-                resp = client.post("https://api.voyageai.com/v1/contextualizedembeddings", headers=headers, json=payload)
+                resp = client.post(
+                    "https://api.voyageai.com/v1/contextualizedembeddings", headers=headers, json=payload
+                )
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
             raise ExternalProviderError(f"Voyage query embedding call failed: {exc}") from exc
         vec = data["data"][0]["data"][0]["embedding"]
-        self.dimension = len(vec)
         return validate_vectors([vec], self.dimension)[0]
 
+
+SUPPORTED_EMBEDDING_PROVIDERS = {
+    "local_hashed": {"neural": False, "native_contextual": False},
+    "sentence_transformers": {"neural": True, "native_contextual": False},
+    "voyage": {"neural": True, "native_contextual": True},
+    "jina": {"neural": True, "native_contextual": False},
+    "openai_compatible": {"neural": True, "native_contextual": False},
+}
 
 _provider_cache: EmbeddingProvider | None = None
 
 
 def get_embedding_provider(settings: Settings | None = None) -> EmbeddingProvider:
+    """Strictly instantiate the configured embedding provider — never silently fall through."""
     global _provider_cache
     if _provider_cache is not None:
         return _provider_cache
     cfg = settings or get_settings()
-    if cfg.embedding_provider == "voyage" and cfg.voyage_api_key:
+    choice = cfg.embedding_provider
+    if choice == "voyage":
         _provider_cache = VoyageContextualEmbeddingAdapter(cfg)
-    elif cfg.embedding_provider == "openai_compatible" and cfg.openai_api_key:
+    elif choice == "jina":
+        _provider_cache = JinaEmbeddingProvider(cfg)
+    elif choice == "openai_compatible":
         _provider_cache = OpenAICompatibleEmbeddingProvider(cfg)
-    elif cfg.embedding_provider == "sentence_transformers":
+    elif choice == "sentence_transformers":
         _provider_cache = SentenceTransformersProvider(cfg)
-    else:
+    elif choice == "local_hashed":
         _provider_cache = LocalHashedEmbeddingProvider(
             model_name=cfg.embedding_model_name,
             dimension=cfg.embedding_dimension,
         )
+    else:
+        raise ExternalProviderError(f"Unsupported embedding_provider: {choice!r}")
     return _provider_cache
 
 

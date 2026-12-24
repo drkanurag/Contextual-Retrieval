@@ -1,20 +1,27 @@
 # Changelog
 
-All notable changes to the Contextual Retrieval AI Platform are documented in this file.
+All notable changes to the Contextual Retrieval AI Platform are documented here.
+
+## [1.1.0] - 2026-12-25 (Investor-Ready Hardening & UX Upgrade)
+### Fixed (P0 Release Blockers)
+- Regenerated clean `frontend/package-lock.json` without `--legacy-peer-deps`; resolved `picomatch` cleanly to `4.0.7` and removed fallback install from `Dockerfile.frontend`.
+- Upgraded `next` from `15.1.3` (`CVE-2025-66478`) to `15.5.31` and applied `postcss@^8.5.23` override (`npm audit --omit=dev` → **0 vulnerabilities**).
+- Upgraded `pypdf` (`5.9.0` → `7.4.2`), `pytest` (`8.4.2` → `9.2.0`), and `pytest-asyncio` (`0.26.0` → `1.5.0`) (`pip-audit` 107 → 1 remaining upstream Pillow advisory).
+- Hardened `Settings.assert_production_safe()` to fail closed on weak secrets, demo seeding, debug mode, public registration, SQLite, insecure cookies, tenant default visibility, unsafe CORS, default S3 creds, and missing provider API keys.
+- Implemented centralized pre-retrieval authorization (`can_read/write/delete/manage`, `can_view/cancel_ingestion_job`, `can_view_conversation`, `can_submit_feedback`, `can_view_retrieval_trace`), removed duplicate-upload disclosure, and added **historical conversation citation re-authorization + answer content redaction**.
+- Fixed `run_hybrid_retrieval()` mode routing bug so standard (`dense`/`bm25`/`hybrid`) and contextual (`contextual_*`) modes strictly select their own indexes.
+- Replaced 60% word-overlap citation check with exact normalized substring verification; removed silent snippet replacement.
+- Replaced hardcoded `localhost:8000` frontend calls with same-origin `/api/v1` proxy rewrites in `next.config.mjs`.
+- Added Alembic revision `0001_initial_schema` (with conditional PostgreSQL `pgvector` HNSW + `FORCE ROW LEVEL SECURITY`) and transaction-scoped `set_tenant_context()`.
+
+### Added & Improved (P1 / P2)
+- Explicit strict factories for Jina embeddings, Voyage contextual embeddings, BGE-M3, BGE CrossEncoder reranker, Voyage reranker, Cohere reranker, Anthropic contextualizer/LLM, OpenAI-compatible, and Ollama (zero silent fallthrough).
+- Document-aware contextualization using previous/next neighbor chunks + bounded `asyncio.Semaphore` parallelism.
+- Real parent-child chunk persistence, monotonic section-sliced source offsets, and explicit `UnsupportedFeatureError` on unimplemented `late_chunking`.
+- Durable ingestion job schema (`worker_id`, `lease_expires_at`, `available_at`, unique tenant idempotency key, `TransactionalOutboxEvent`), monotonic revision activation guard, and active-revision-aware KG cleanup.
+- Real-stage SSE streaming (`stage` → `meta` → `final`/`error`) with zero artificial `asyncio.sleep()` delays, bounded 1 MB chunked upload reader, bounded Prometheus route-template labels, and SQL-aggregated scoped dashboard stats.
+- Public investor landing page (`/`), isolated live **Contextual Retrieval Explorer** (`/explorer`), authenticated workspace overview (`/workspace`), upgraded 3-panel Research Chat with request-generation race protection, adaptive pipeline polling, CSS motion tokens with `prefers-reduced-motion`, and consistent SQLite online backup API.
+- Added standalone `scripts/seed_demo.py`, `frontend/.dockerignore`, `backend/.dockerignore`, `frontend/public/.gitkeep`, and strict `local`/`production` Docker Compose profiles.
 
 ## [1.0.0] - 2026-12-25
-### Added
-- Product, business, software, and technical specifications (`docs/PRD_BRD_SRS_TRD.md`), architecture diagrams (`docs/ARCHITECTURE.md`), STRIDE threat model (`docs/THREAT_MODEL_AND_SECURITY.md`), ADRs 001–007 (`docs/ADR.md`), and implementation tracker.
-- Modular FastAPI backend with normalized SQLAlchemy 2.0 ORM (28+ tables), Alembic setup, and PostgreSQL 16 `pgvector` RLS SQL script.
-- Security layer: PBKDF2-SHA256 hashing, HS256 JWT auth, RBAC, pre-retrieval tenant & document ACL enforcement, upload validation & zip-bomb guards, SSRF guard, PII redactor, prompt-injection detector, audit trail, rate limiter, and HTTP security headers.
-- Multi-format document parsing (`PDF`, `DOCX`, `PPTX`, `XLSX`, `CSV`, `JSON`, `XML`, `HTML`, `MD`, `TXT`) with quality reports and Unicode normalization.
-- 12 configurable chunking strategies with deterministic SHA-256 `create_chunk_id`.
-- Prompt-versioned Contextual Enrichment Engine with structured JSON output, grounding verification, caching, and separate storage of `original_text`, `generated_context`, and `contextualized_text`.
-- Interchangeable embedding, contextualizer, reranker, and LLM provider protocols with zero-API deterministic local defaults and opt-in Voyage/Cohere/OpenAI-compatible/Ollama/SentenceTransformers adapters.
-- Synchronized Standard & Contextual BM25 inverted indexes and vector indexes with atomic revision activation on ingestion.
-- Query understanding engine, parallel hybrid retrieval, deterministic Weighted RRF, cross-scorer reranking with MMR diversity & timeout fallback.
-- Evidence-grounded answer generation with SSE streaming, strict citation validator, conflict detection, and explicit `INSUFFICIENT_EVIDENCE` abstention.
-- Feature-flagged Knowledge Graph (entity/relation extraction, BFS traversal) and allowlisted read-only SQL / Industrial Intelligence module.
-- Reproducible evaluation harness (P@K, R@K, Hit@K, MRR + bootstrap CI, NDCG@K, MAP, latency percentiles, citation & abstention accuracy) and A–G ablation runner (`scripts/run_benchmarks.py`).
-- Next.js App Router frontend with dark/light themes, WCAG 2.2 AA practices, and 12 routes covering dashboard, streaming chat, hybrid search, documents, chunk preview, pipeline monitor, knowledge graph, evaluations, feedback, monitoring, admin/SQL, and auth.
-- Dockerfiles, `docker-compose.yml` (with optional monitoring profile), Prometheus config, GitHub Actions CI workflow, and SHA-256 verified backup/restore script.
+- Initial platform release.

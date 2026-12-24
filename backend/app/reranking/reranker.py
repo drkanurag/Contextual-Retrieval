@@ -1,4 +1,4 @@
-"""Cross-encoder reranking interface, local calibrated cross-scorer, MMR diversity, and fallback."""
+"""Cross-encoder reranking interfaces with honest provider selection, MMR diversity, and fallback."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ from typing import Protocol
 import httpx
 
 from app.config.settings import Settings, get_settings
+from app.core.exceptions import ExternalProviderError
 from app.core.logging import get_logger
 from app.indexing.bm25 import tokenize_bm25
+from app.monitoring.metrics import PROVIDER_FALLBACKS_TOTAL
 from app.retrieval.hybrid import FusedCandidate
 
 logger = get_logger(__name__)
@@ -28,6 +30,7 @@ class RerankInput:
 
 
 class RerankerProvider(Protocol):
+    provider_name: str
     model_name: str
 
     def score_pairs(self, query: str, inputs: list[RerankInput]) -> list[float]: ...
@@ -40,12 +43,9 @@ def _jaccard_similarity(a: set[str], b: set[str]) -> float:
 
 
 class LocalCrossScorerReranker:
-    """Zero-API calibrated multi-signal reranker.
+    """Zero-API multi-signal lexical/structural reranker (NOT a neural cross-encoder)."""
 
-    Combines exact-phrase match, query-term coverage, exact-ID hit bonus,
-    heading/title match, normalized dense & BM25 signals, and compactness bonus.
-    Note: scores are relative ranking signals, NOT calibrated answer probabilities.
-    """
+    provider_name = "local_cross_scorer"
 
     def __init__(self, model_name: str = "local-lexical-semantic-reranker-v1") -> None:
         self.model_name = model_name
@@ -63,7 +63,8 @@ class LocalCrossScorerReranker:
         for inp in inputs:
             doc_lower = inp.text.lower()
             meta_lower = f"{inp.title} {inp.section}".lower()
-            d_tokens = set(tokenize_bm25(inp.text, expand_synonyms=False))
+            d_list = tokenize_bm25(inp.text, expand_synonyms=False)
+            d_tokens = set(d_list)
             m_tokens = set(tokenize_bm25(meta_lower, expand_synonyms=False))
 
             coverage = sum(1 for t in q_tokens if t in d_tokens) / max(len(q_tokens), 1)
@@ -71,9 +72,7 @@ class LocalCrossScorerReranker:
             id_hit = (sum(1 for t in q_ids if t in d_tokens or t in doc_lower) / len(q_ids)) if q_ids else 0.0
             exact_phrase = 1.0 if (len(q_lower) >= 6 and q_lower in doc_lower) else 0.0
 
-            # Bigram proximity overlap
             q_bigrams = {f"{q_tokens[i]}_{q_tokens[i+1]}" for i in range(len(q_tokens) - 1)}
-            d_list = tokenize_bm25(inp.text, expand_synonyms=False)
             d_bigrams = {f"{d_list[i]}_{d_list[i+1]}" for i in range(len(d_list) - 1)}
             bg_score = (len(q_bigrams & d_bigrams) / len(q_bigrams)) if q_bigrams else 0.0
 
@@ -91,15 +90,41 @@ class LocalCrossScorerReranker:
                 + 0.08 * exact_phrase
                 + (0.18 * id_hit if q_ids else 0.0)
             )
-            # Sigmoid-free bounded ranking score in [0, 1]
             scores.append(round(float(min(1.0, max(0.0, raw))), 6))
         return scores
 
 
-class CohereRerankerAdapter:
-    """Optional Cohere Rerank API adapter (opt-in via COHERE_API_KEY)."""
+class BGERerankerProvider:
+    """Self-hosted neural CrossEncoder reranker (requires `sentence-transformers`)."""
+
+    provider_name = "bge_reranker"
 
     def __init__(self, settings: Settings) -> None:
+        try:
+            from sentence_transformers import CrossEncoder  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ExternalProviderError(
+                "BGE CrossEncoder requires 'sentence-transformers'. Install with `pip install '.[neural]'`."
+            ) from exc
+        self.model_name = settings.reranker_model_name or "BAAI/bge-reranker-v2-m3"
+        self._model = CrossEncoder(self.model_name)
+
+    def score_pairs(self, query: str, inputs: list[RerankInput]) -> list[float]:
+        if not inputs:
+            return []
+        pairs = [(query, inp.text) for inp in inputs]
+        raw = self._model.predict(pairs)
+        return [round(float(s), 6) for s in raw]
+
+
+class CohereRerankerAdapter:
+    """Cohere Rerank API adapter (opt-in via COHERE_API_KEY)."""
+
+    provider_name = "cohere"
+
+    def __init__(self, settings: Settings) -> None:
+        if not settings.cohere_api_key:
+            raise ExternalProviderError("COHERE_API_KEY is required for cohere reranker.")
         self.model_name = settings.reranker_model_name or "rerank-v3.5"
         self.api_key = settings.cohere_api_key
 
@@ -121,13 +146,50 @@ class CohereRerankerAdapter:
         return scores
 
 
+class VoyageRerankerAdapter:
+    """Voyage AI Rerank API adapter (opt-in via VOYAGE_API_KEY)."""
+
+    provider_name = "voyage"
+
+    def __init__(self, settings: Settings) -> None:
+        if not settings.voyage_api_key:
+            raise ExternalProviderError("VOYAGE_API_KEY is required for voyage reranker.")
+        self.model_name = settings.reranker_model_name or "rerank-2"
+        self.api_key = settings.voyage_api_key
+
+    def score_pairs(self, query: str, inputs: list[RerankInput]) -> list[float]:
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": self.model_name,
+            "query": query,
+            "documents": [inp.text for inp in inputs],
+            "top_k": len(inputs),
+        }
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post("https://api.voyageai.com/v1/rerank", headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        scores = [0.0] * len(inputs)
+        for item in data.get("data", []):
+            scores[int(item["index"])] = float(item["relevance_score"])
+        return scores
+
+
 def get_reranker(settings: Settings | None = None) -> RerankerProvider | None:
+    """Strictly instantiate the configured reranker — never silently fall through."""
     cfg = settings or get_settings()
-    if cfg.reranker_provider == "none":
+    choice = cfg.reranker_provider
+    if choice == "none":
         return None
-    if cfg.reranker_provider == "cohere" and cfg.cohere_api_key:
+    if choice == "cohere":
         return CohereRerankerAdapter(cfg)
-    return LocalCrossScorerReranker(model_name=cfg.reranker_model_name)
+    if choice == "voyage":
+        return VoyageRerankerAdapter(cfg)
+    if choice == "bge_reranker":
+        return BGERerankerProvider(cfg)
+    if choice == "local_cross_scorer":
+        return LocalCrossScorerReranker(model_name=cfg.reranker_model_name)
+    raise ExternalProviderError(f"Unsupported reranker_provider: {choice!r}")
 
 
 def apply_mmr_diversity(
@@ -179,10 +241,7 @@ async def rerank_candidates(
     mmr_lambda: float = 0.7,
     timeout_seconds: float = 10.0,
 ) -> tuple[list[FusedCandidate], float, bool]:
-    """Rerank candidates with timeout fallback to original authorized RRF order.
-
-    Returns `(ranked_candidates, latency_ms, used_fallback)`.
-    """
+    """Rerank candidates with timeout fallback to original authorized RRF order."""
     if not inputs:
         return [], 0.0, False
     t0 = time.perf_counter()
@@ -212,7 +271,8 @@ async def rerank_candidates(
             out.append(cand)
         return out, round((time.perf_counter() - t0) * 1000.0, 3), False
     except Exception as exc:
-        logger.warning("Reranker failed or timed out (%s); falling back to RRF ranking.", exc)
+        logger.warning("Reranker '%s' failed (%s); falling back to RRF ranking.", reranker.provider_name, exc)
+        PROVIDER_FALLBACKS_TOTAL.labels(component="reranker", requested_provider=reranker.provider_name).inc()
         fallback = [inp.candidate for inp in inputs[:top_k]]
         for idx, cand in enumerate(fallback, start=1):
             cand.final_rank = idx

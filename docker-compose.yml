@@ -1,94 +1,136 @@
 services:
+  # ---------------------------------------------------------------------------
+  # Production / Full-Stack Dependencies (`docker compose --profile production up`)
+  # Databases & caches are kept on the private internal network (not exposed publicly).
+  # ---------------------------------------------------------------------------
   postgres:
+    profiles: ["production"]
     image: pgvector/pgvector:pg16
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-ctx_app}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ChangeMe_PG_2026}
+      POSTGRES_USER: ${POSTGRES_USER:-ctx_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-contextual_retrieval}
-    ports:
-      - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./backend/migrations/postgresql_rls.sql:/docker-entrypoint-initdb.d/02_rls.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ctx_app}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ctx_migrator} -d ${POSTGRES_DB:-contextual_retrieval}"]
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - internal
 
   redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    profiles: ["production"]
+    image: redis:7.4-alpine
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - internal
 
   minio:
-    image: minio/minio:latest
+    profiles: ["production"]
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-ChangeMe_MinIO_2026}
-    ports:
-      - "9000:9000"
-      - "9001:9001"
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY in .env}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?Set S3_SECRET_KEY in .env}
     volumes:
       - minio_data:/data
+    networks:
+      - internal
 
+  migrate:
+    profiles: ["production"]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ctx_migrator}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-contextual_retrieval}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - internal
+
+  # ---------------------------------------------------------------------------
+  # Application Services (default local SQLite profile, or override for prod)
+  # ---------------------------------------------------------------------------
   backend:
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.backend
-    env_file:
-      - .env.example
     environment:
-      APP_ENV: development
-      DATABASE_URL: sqlite+aiosqlite:////app/data/contextual_retrieval.db
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DATABASE_URL:-sqlite+aiosqlite:////app/data/contextual_retrieval.db}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       STORAGE_LOCAL_PATH: /app/data/object_storage
-      CACHE_BACKEND: memory
+      CACHE_BACKEND: ${CACHE_BACKEND:-memory}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-local-docker-secret-key-replace-in-prod-2026}
+      ENABLE_DEMO_SEED: ${ENABLE_DEMO_SEED:-true}
+      ENABLE_INVESTOR_DEMO: "true"
+      DEFAULT_DOCUMENT_VISIBILITY: ${DEFAULT_DOCUMENT_VISIBILITY:-private}
+      METRICS_SCRAPE_TOKEN: ${METRICS_SCRAPE_TOKEN:-}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - backend_data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready')"]
       interval: 15s
       timeout: 5s
       retries: 3
+    networks:
+      - internal
 
   frontend:
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.frontend
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+        BACKEND_INTERNAL_URL: http://backend:8000
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
     ports:
       - "3000:3000"
     depends_on:
       backend:
         condition: service_healthy
+    networks:
+      - internal
 
   # Optional monitoring profile: docker compose --profile monitoring up
   prometheus:
     profiles: ["monitoring"]
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.2.0
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./infrastructure/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - internal
 
   grafana:
     profiles: ["monitoring"]
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.5.2
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-ChangeMe_Grafana_2026}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
     depends_on:
       - prometheus
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge
 
 volumes:
   pg_data:

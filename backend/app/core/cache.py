@@ -1,4 +1,4 @@
-"""Permission- and version-aware caching abstraction (Memory LRU/TTL + Redis hook)."""
+"""Permission- and version-aware caching abstraction (Memory LRU/TTL + bounded Redis)."""
 
 from __future__ import annotations
 
@@ -95,12 +95,14 @@ class MemoryTTLCache:
 
 
 class RedisCacheAdapter:
-    """Optional Redis cache adapter; falls back transparently only on construction error."""
+    """Bounded Redis cache using versioned tenant namespaces and batched SCAN deletes."""
 
     def __init__(self, redis_url: str, default_ttl_seconds: int = 300) -> None:
-        import redis  # type: ignore[import-untyped]
+        import redis  # type: ignore[import-not-found]
 
-        self._client = redis.Redis.from_url(redis_url, decode_responses=True)
+        self._client = redis.Redis.from_url(
+            redis_url, decode_responses=True, socket_connect_timeout=2.0, socket_timeout=2.0
+        )
         self.default_ttl_seconds = default_ttl_seconds
         self._hits = 0
         self._misses = 0
@@ -120,17 +122,23 @@ class RedisCacheAdapter:
     def delete(self, key: str) -> None:
         self._client.delete(key)
 
+    def _delete_pattern_batched(self, pattern: str, batch_size: int = 200) -> int:
+        deleted = 0
+        batch: list[str] = []
+        for key in self._client.scan_iter(match=pattern, count=batch_size):
+            batch.append(key)
+            if len(batch) >= batch_size:
+                deleted += int(self._client.delete(*batch))
+                batch.clear()
+        if batch:
+            deleted += int(self._client.delete(*batch))
+        return deleted
+
     def invalidate_prefix(self, prefix: str) -> int:
-        keys = list(self._client.scan_iter(match=f"{prefix}*"))
-        if keys:
-            self._client.delete(*keys)
-        return len(keys)
+        return self._delete_pattern_batched(f"{prefix}*")
 
     def invalidate_tenant(self, tenant_id: str) -> int:
-        keys = list(self._client.scan_iter(match=f"*:t:{tenant_id}:*"))
-        if keys:
-            self._client.delete(*keys)
-        return len(keys)
+        return self._delete_pattern_batched(f"*:t:{tenant_id}:*")
 
     def stats(self) -> dict[str, Any]:
         total = self._hits + self._misses
@@ -150,11 +158,8 @@ def get_cache(backend: str = "memory", redis_url: str = "", default_ttl: int = 3
     if _cache_instance is not None:
         return _cache_instance
     if backend == "redis" and redis_url:
-        try:
-            _cache_instance = RedisCacheAdapter(redis_url, default_ttl_seconds=default_ttl)
-            return _cache_instance
-        except Exception:
-            pass
+        _cache_instance = RedisCacheAdapter(redis_url, default_ttl_seconds=default_ttl)
+        return _cache_instance
     _cache_instance = MemoryTTLCache(default_ttl_seconds=default_ttl)
     return _cache_instance
 

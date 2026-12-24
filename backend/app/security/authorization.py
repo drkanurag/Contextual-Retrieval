@@ -1,4 +1,9 @@
-"""Pre-retrieval tenant and document-level authorization policy engine."""
+"""Central pre-retrieval authorization policy engine.
+
+Uniformly enforces tenant isolation, RBAC, and document-level read/write/admin
+grants across documents, jobs, failures, conversations, citations, feedback,
+knowledge graph edges, and retrieval traces.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AuthorizationError
-from app.models.entities import Document, DocumentPermission, DocumentStatus, RoleName, Tenant, User
+from app.models.entities import (
+    Citation,
+    Conversation,
+    Document,
+    DocumentPermission,
+    DocumentStatus,
+    IngestionJob,
+    Message,
+    RetrievalRun,
+    RoleName,
+    Tenant,
+    User,
+)
+
+_LEVEL_ORDER = {"read": 1, "write": 2, "admin": 3}
 
 
 def is_admin(user: User) -> bool:
@@ -14,7 +33,10 @@ def is_admin(user: User) -> bool:
 
 
 def can_write_documents(user: User) -> bool:
-    return bool(user.role and user.role.name in (RoleName.ADMIN.value, RoleName.EDITOR.value, RoleName.ANALYST.value))
+    return bool(
+        user.role
+        and user.role.name in (RoleName.ADMIN.value, RoleName.EDITOR.value, RoleName.ANALYST.value)
+    )
 
 
 def require_roles(user: User, *allowed_roles: str) -> None:
@@ -36,6 +58,125 @@ async def bump_tenant_permission_version(db: AsyncSession, tenant_id: str) -> in
     tenant.permission_version += 1
     await db.flush()
     return tenant.permission_version
+
+
+async def _has_document_grant(
+    db: AsyncSession, user: User, document: Document, min_level: str
+) -> bool:
+    role_name = user.role.name if user.role else ""
+    min_rank = _LEVEL_ORDER[min_level]
+    perm_stmt = select(DocumentPermission).where(
+        DocumentPermission.document_id == document.id,
+        DocumentPermission.tenant_id == user.tenant_id,
+    )
+    perms = (await db.execute(perm_stmt)).scalars().all()
+    for p in perms:
+        principal_match = (p.principal_type == "user" and p.principal_id == user.id) or (
+            p.principal_type == "role" and p.principal_id == role_name
+        )
+        if principal_match and _LEVEL_ORDER.get(p.access_level, 0) >= min_rank:
+            return True
+    return False
+
+
+async def can_read_document(db: AsyncSession, user: User, document: Document) -> bool:
+    if document.is_deleted or document.tenant_id != user.tenant_id:
+        return False
+    if is_admin(user) or document.owner_id == user.id or document.visibility == "tenant":
+        return True
+    if document.visibility == "private":
+        return False
+    return await _has_document_grant(db, user, document, "read")
+
+
+async def user_can_read_document(db: AsyncSession, user: User, document: Document) -> bool:
+    """Alias preserved for backwards compatibility."""
+    return await can_read_document(db, user, document)
+
+
+async def can_write_document(db: AsyncSession, user: User, document: Document) -> bool:
+    if document.is_deleted or document.tenant_id != user.tenant_id:
+        return False
+    if is_admin(user) or document.owner_id == user.id:
+        return True
+    if user.role and user.role.name == RoleName.VIEWER.value:
+        return False
+    return await _has_document_grant(db, user, document, "write")
+
+
+async def can_delete_document(db: AsyncSession, user: User, document: Document) -> bool:
+    if document.is_deleted or document.tenant_id != user.tenant_id:
+        return False
+    if is_admin(user) or document.owner_id == user.id:
+        return True
+    return await _has_document_grant(db, user, document, "admin")
+
+
+async def can_manage_document_permissions(
+    db: AsyncSession, user: User, document: Document
+) -> bool:
+    if document.is_deleted or document.tenant_id != user.tenant_id:
+        return False
+    if is_admin(user) or document.owner_id == user.id:
+        return True
+    return await _has_document_grant(db, user, document, "admin")
+
+
+async def can_view_ingestion_job(db: AsyncSession, user: User, job: IngestionJob) -> bool:
+    if job.tenant_id != user.tenant_id:
+        return False
+    if is_admin(user):
+        return True
+    doc = (await db.execute(select(Document).where(Document.id == job.document_id))).scalar_one_or_none()
+    if doc is None:
+        return False
+    return await can_read_document(db, user, doc)
+
+
+async def can_cancel_ingestion_job(db: AsyncSession, user: User, job: IngestionJob) -> bool:
+    if job.tenant_id != user.tenant_id:
+        return False
+    if is_admin(user):
+        return True
+    doc = (await db.execute(select(Document).where(Document.id == job.document_id))).scalar_one_or_none()
+    if doc is None:
+        return False
+    return await can_write_document(db, user, doc)
+
+
+async def can_view_conversation(user: User, conversation: Conversation) -> bool:
+    return conversation.tenant_id == user.tenant_id and (
+        conversation.user_id == user.id or is_admin(user)
+    )
+
+
+async def can_view_retrieval_trace(user: User, run: RetrievalRun) -> bool:
+    return run.tenant_id == user.tenant_id and (run.user_id == user.id or is_admin(user))
+
+
+async def can_submit_feedback(
+    db: AsyncSession,
+    user: User,
+    *,
+    message_id: str | None = None,
+    retrieval_run_id: str | None = None,
+) -> bool:
+    if message_id:
+        msg = (await db.execute(select(Message).where(Message.id == message_id))).scalar_one_or_none()
+        if msg is None or msg.tenant_id != user.tenant_id:
+            return False
+        conv = (
+            await db.execute(select(Conversation).where(Conversation.id == msg.conversation_id))
+        ).scalar_one_or_none()
+        if conv is None or not await can_view_conversation(user, conv):
+            return False
+    if retrieval_run_id:
+        run = (
+            await db.execute(select(RetrievalRun).where(RetrievalRun.id == retrieval_run_id))
+        ).scalar_one_or_none()
+        if run is None or not await can_view_retrieval_trace(user, run):
+            return False
+    return True
 
 
 async def resolve_authorized_document_ids(
@@ -81,15 +222,11 @@ async def resolve_authorized_document_ids(
     role_name = user.role.name if user.role else ""
     authorized: list[str] = []
     for doc in docs:
-        if doc.visibility == "tenant":
-            authorized.append(doc.id)
-            continue
-        if doc.owner_id == user.id:
+        if doc.visibility == "tenant" or doc.owner_id == user.id:
             authorized.append(doc.id)
             continue
         if doc.visibility == "private":
             continue
-        # Restricted: require explicit user or role grant
         doc_perms = perms_by_doc.get(doc.id, [])
         if any(
             (p.principal_type == "user" and p.principal_id == user.id)
@@ -101,21 +238,39 @@ async def resolve_authorized_document_ids(
     return authorized
 
 
-async def user_can_read_document(db: AsyncSession, user: User, document: Document) -> bool:
-    if document.is_deleted or document.tenant_id != user.tenant_id:
-        return False
-    if is_admin(user) or document.owner_id == user.id or document.visibility == "tenant":
-        return True
-    if document.visibility == "private":
-        return False
-    role_name = user.role.name if user.role else ""
-    perm_stmt = select(DocumentPermission).where(
-        DocumentPermission.document_id == document.id,
-        DocumentPermission.tenant_id == user.tenant_id,
-    )
-    perms = (await db.execute(perm_stmt)).scalars().all()
-    return any(
-        (p.principal_type == "user" and p.principal_id == user.id)
-        or (p.principal_type == "role" and p.principal_id == role_name)
-        for p in perms
-    )
+async def filter_and_redact_historical_message(
+    *,
+    authorized_doc_ids: set[str],
+    content: str,
+    citations: list[Citation],
+    role: str,
+) -> tuple[str, list[dict], bool]:
+    """Reauthorize historical citations and redact answer content if any source is revoked/deleted."""
+    if role != "assistant" or not citations:
+        return content, [], False
+
+    revoked = [c for c in citations if c.document_id not in authorized_doc_ids]
+    if revoked:
+        # Fail closed: do NOT leave restricted source facts inside historical answer text!
+        redacted_text = (
+            "[Content redacted: one or more source documents referenced in this historical answer "
+            "have been deleted or are no longer within your current authorization scope.]"
+        )
+        return redacted_text, [], True
+
+    safe_cits = [
+        {
+            "source_id": c.source_id,
+            "chunk_id": c.chunk_id,
+            "document_id": c.document_id,
+            "document_version": c.document_version,
+            "title": c.title,
+            "page_number": c.page_number,
+            "section": c.section,
+            "original_excerpt": c.original_excerpt,
+            "source_location": c.source_location,
+            "verified": c.verified,
+        }
+        for c in citations
+    ]
+    return content, safe_cits, False
