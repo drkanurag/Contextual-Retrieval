@@ -25,14 +25,21 @@ async def upsert_pgvector_embedding(
     model_version: str,
     variant: str,
     vector: list[float],
+    provider: str = "local_hashed",
+    index_generation: str = "v1",
 ) -> None:
     """Persist native `vector` column value on PostgreSQL deployments."""
+    if not vector:
+        raise ValueError("Embedding vector cannot be empty.")
     vec_literal = format_pgvector(vector)
     await db.execute(
         text(
             """
             UPDATE embeddings
-            SET embedding_vec = CAST(:vec AS vector)
+            SET embedding_vec = CAST(:vec AS vector),
+                provider = :provider,
+                index_generation = :index_generation,
+                dimension = :dimension
             WHERE chunk_id = :chunk_id
               AND model_version = :model_version
               AND variant = :variant
@@ -43,6 +50,9 @@ async def upsert_pgvector_embedding(
             "chunk_id": chunk_id,
             "model_version": model_version,
             "variant": variant,
+            "provider": provider,
+            "index_generation": index_generation,
+            "dimension": len(vector),
         },
     )
 
@@ -57,6 +67,8 @@ async def search_pgvector(
     variant: str,
     top_k: int = 20,
     min_score: float = 0.01,
+    provider: str = "local_hashed",
+    index_generation: str = "v1",
 ) -> list[VectorHit]:
     """Execute HNSW-indexed cosine-distance search in PostgreSQL with pre-retrieval ACLs."""
     if not authorized_doc_ids:
@@ -74,6 +86,8 @@ async def search_pgvector(
         INNER JOIN documents d ON d.id = c.document_id
         WHERE e.tenant_id = :tenant_id
           AND e.model_version = :model_version
+          AND e.provider = :provider
+          AND e.index_generation = :index_generation
           AND e.variant = :variant
           AND e.embedding_vec IS NOT NULL
           AND d.is_deleted = false
@@ -91,6 +105,8 @@ async def search_pgvector(
                 "qvec": vec_literal,
                 "tenant_id": tenant_id,
                 "model_version": model_version,
+                "provider": provider,
+                "index_generation": index_generation,
                 "variant": variant,
                 "doc_ids": doc_ids,
                 "top_k": int(top_k),

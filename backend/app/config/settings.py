@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=10000)
     auth_rate_limit_per_minute: int = Field(default=20, ge=5, le=1000)
     trust_proxy_headers: bool = False
+    trusted_proxy_ips: str = "127.0.0.1"
 
     # Database
     database_url: str = "sqlite+aiosqlite:///./data/contextual_retrieval.db"
@@ -66,6 +67,12 @@ class Settings(BaseSettings):
     db_echo: bool = False
     db_auto_create_tables: bool = True
     db_enforce_rls_context: bool = False
+    ingestion_mode: Literal["inline", "durable"] = "inline"
+    worker_lease_seconds: int = Field(default=90, ge=6, le=3600)
+    index_generation: str = "v1"
+    provider_timeout_seconds: float = Field(default=30, ge=1, le=180)
+    provider_max_concurrency: int = Field(default=8, ge=1, le=64)
+    provider_retry_budget: int = Field(default=1, ge=0, le=3)
 
     # Object Storage
     storage_backend: Literal["local", "s3"] = "local"
@@ -211,6 +218,16 @@ class Settings(BaseSettings):
             errors.append("ENABLE_PUBLIC_REGISTRATION must be false in staging/production.")
         if self.database_url.startswith("sqlite"):
             errors.append("SQLite is prohibited in staging/production; configure PostgreSQL.")
+        if not self.is_postgres:
+            errors.append("Production requires PostgreSQL.")
+        if self.storage_backend != "s3" or self.cache_backend != "redis":
+            errors.append("Production requires S3 storage and Redis cache.")
+        if self.ingestion_mode != "durable":
+            errors.append("Production requires durable ingestion workers.")
+        if self.db_auto_create_tables:
+            errors.append("Production requires migrations; disable DB_AUTO_CREATE_TABLES.")
+        if self.trust_proxy_headers and (not self.trusted_proxy_ips or "*" in self.trusted_proxy_ips):
+            errors.append("Trusted proxies must be explicitly allowlisted.")
         if not self.cookie_secure:
             errors.append("COOKIE_SECURE must be true in staging/production.")
         if self.default_document_visibility == "tenant":

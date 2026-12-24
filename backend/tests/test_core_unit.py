@@ -72,6 +72,14 @@ def test_assert_production_safe_rejects_unsafe_configs():
         app_debug=False,
         enable_public_registration=False,
         database_url="postgresql+asyncpg://app:pw@postgres:5432/db",
+        db_auto_create_tables=False,
+        ingestion_mode="durable",
+        storage_backend="s3",
+        s3_access_key="ctx-production",
+        s3_secret_key="S" * 32,
+        s3_bucket_name="contextual-documents",
+        cache_backend="redis",
+        redis_url="redis://:" + ("R" * 32) + "@redis:6379/0",
         cookie_secure=True,
         default_document_visibility="private",
         cors_origins="https://app.example.com",
@@ -248,10 +256,10 @@ def test_exact_excerpt_citation_validation_rejects_fabricated_snippets():
 
     verified, rejected = validate_citations(
         [
-            {"source_id": "S1", "document_id": "d1", "document_version": 1, "original_excerpt": "bearing temperature must not exceed 85"},
-            {"source_id": "S1", "original_excerpt": "paraphrased fake claim not verbatim"},
-            {"source_id": "S2", "document_id": "d2", "document_version": 1, "original_excerpt": "totally invented text"},
-            {"source_id": "S99", "original_excerpt": "fake"},
+            {"source_id": "S1", "document_id": "d1", "document_version": 1, "original_excerpt": "bearing temperature must not exceed 85", "claim": "bearing temperature must not exceed 85"},
+            {"source_id": "S1", "original_excerpt": "paraphrased fake claim not verbatim", "claim": "paraphrased fake claim"},
+            {"source_id": "S2", "document_id": "d2", "document_version": 1, "original_excerpt": "totally invented text", "claim": "totally invented claim"},
+            {"source_id": "S99", "original_excerpt": "fake", "claim": "fake claim"},
         ],
         [s1, s2],
     )

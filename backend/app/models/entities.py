@@ -39,6 +39,7 @@ class DocumentStatus(StrEnum):
     READY = "READY"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    DEAD_LETTER = "DEAD_LETTER"
 
 
 class EvidenceStatus(StrEnum):
@@ -131,6 +132,39 @@ class User(Base):
 # ---------------------------------------------------------------------------
 
 
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class LexicalChunk(Base):
+    __tablename__ = "lexical_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(ForeignKey("document_chunks.chunk_id", ondelete="CASCADE"), primary_key=True)
+    variant: Mapped[str] = mapped_column(String(32), primary_key=True)
+    index_generation: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    text_lower: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class LexicalTerm(Base):
+    __tablename__ = "lexical_terms"
+    __table_args__ = (Index("ix_lexical_lookup", "tenant_id", "index_generation", "variant", "term"),)
+
+    chunk_id: Mapped[str] = mapped_column(ForeignKey("document_chunks.chunk_id", ondelete="CASCADE"), primary_key=True)
+    variant: Mapped[str] = mapped_column(String(32), primary_key=True)
+    index_generation: Mapped[str] = mapped_column(String(64), primary_key=True)
+    term: Mapped[str] = mapped_column(String(512), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    frequency: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
@@ -189,6 +223,7 @@ class DocumentVersion(Base):
     storage_key: Mapped[str] = mapped_column(String(500), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default=DocumentStatus.UPLOADED.value, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    index_generation: Mapped[str] = mapped_column(String(64), default="v1", server_default="v1", nullable=False)
     chunking_strategy: Mapped[str] = mapped_column(String(64), default="structure_aware", nullable=False)
     chunk_size: Mapped[int] = mapped_column(Integer, default=512, nullable=False)
     chunk_overlap: Mapped[int] = mapped_column(Integer, default=64, nullable=False)
@@ -308,7 +343,7 @@ class IndexVersion(Base):
 class EmbeddingRecord(Base):
     __tablename__ = "embeddings"
     __table_args__ = (
-        UniqueConstraint("chunk_id", "model_version", "variant", name="uq_chunk_model_variant"),
+        UniqueConstraint("chunk_id", "provider", "model_version", "variant", "index_generation", name="uq_embedding_identity"),
         Index("ix_embeddings_tenant_model_variant", "tenant_id", "model_version", "variant"),
     )
 
@@ -321,6 +356,8 @@ class EmbeddingRecord(Base):
     )
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
     model_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), default="local_hashed", server_default="local_hashed", nullable=False)
+    index_generation: Mapped[str] = mapped_column(String(64), default="v1", server_default="v1", nullable=False)
     variant: Mapped[str] = mapped_column(String(32), default="contextual", nullable=False)  # original | contextual
     dimension: Mapped[int] = mapped_column(Integer, nullable=False)
     vector_json: Mapped[list] = mapped_column(JSON, nullable=False)
@@ -352,6 +389,7 @@ class IngestionJob(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ownership_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -374,6 +412,8 @@ class TransactionalOutboxEvent(Base):
     aggregate_id: Mapped[str] = mapped_column(String(128), nullable=False)
     payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     processed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ownership_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

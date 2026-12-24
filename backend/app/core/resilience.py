@@ -19,14 +19,17 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._failures = 0
         self._opened_at: float | None = None
+        self._half_open_trials = 0
+        self._half_open_limit = 1
 
     def before_call(self) -> None:
         with self._lock:
             if self._opened_at is None:
                 return
             if (time.monotonic() - self._opened_at) >= self.recovery_timeout_seconds:
-                # Allow half-open trial request
-                self._opened_at = None
+                if self._half_open_trials >= self._half_open_limit:
+                    raise CircuitOpenError("Provider circuit breaker is half-open; trial limit reached.")
+                self._half_open_trials += 1
                 return
             raise CircuitOpenError("Provider circuit breaker is open; retry after cooldown.")
 
@@ -34,6 +37,7 @@ class CircuitBreaker:
         with self._lock:
             self._failures = 0
             self._opened_at = None
+            self._half_open_trials = 0
 
     def record_failure(self) -> None:
         with self._lock:

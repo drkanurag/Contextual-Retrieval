@@ -258,6 +258,7 @@ class LocalGroundedSynthesizer:
                         "document_id": src.document_id,
                         "document_version": src.document_version,
                         "original_excerpt": sent,
+                        "claim": sent,
                     }
                 )
 

@@ -106,16 +106,27 @@ def validate_citations(
             continue
 
         claimed_ver = raw.get("document_version")
-        if claimed_ver is not None and int(claimed_ver) != src.document_version:
-            rejected.append(f"Citation '{sid}' document_version mismatch.")
-            continue
+        if claimed_ver is not None:
+            try:
+                claimed_ver_int = int(claimed_ver)
+            except (TypeError, ValueError, OverflowError):
+                rejected.append(f"Citation '{sid}' has malformed document_version.")
+                continue
+            if claimed_ver_int != src.document_version:
+                rejected.append(f"Citation '{sid}' document_version mismatch.")
+                continue
 
         excerpt = str(raw.get("original_excerpt") or "").strip()
         if not excerpt_supported(excerpt, src.original_text):
             rejected.append(f"Citation '{sid}' excerpt is not an exact substring of the authorized source.")
             continue
 
-        claim_text = str(raw.get("claim") or excerpt).strip()
+        claim_text = str(raw.get("claim") or "").strip()
+        if not claim_text:
+            rejected.append(
+                f"Citation '{sid}' omitted its claim; an excerpt alone is not answer-level support."
+            )
+            continue
         supported, support_score, reason = verify_claim_entailment(claim_text, src.original_text)
         if not supported:
             rejected.append(f"Citation '{sid}' failed claim entailment: {reason}")

@@ -56,7 +56,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=cfg.app_name,
-        version="1.1.0",
+        version="1.2.0",
         description=(
             "Modular, security-hardened Contextual Retrieval AI Platform supporting "
             "explicit-mode Contextual Embeddings, Contextual BM25, Weighted RRF, "
@@ -137,7 +137,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def root() -> dict[str, str]:
         return {
             "service": cfg.app_name,
-            "version": "1.1.0",
+            "version": "1.2.0",
             "docs": "/docs",
             "api_prefix": cfg.api_v1_prefix,
         }

@@ -36,3 +36,7 @@ storage_local/
 .DS_Store
 Thumbs.db
 *.log
+
+.local/
+frontend/test-results/
+frontend/playwright-report/

@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
-import socket
 import time
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chunking.chunkers import chunk_document
 from app.config.settings import Settings, get_settings
 from app.contextualization.engine import contextualize_chunks, get_contextualizer
 from app.core.cache import get_cache
-from app.core.database import get_session_factory
+from app.core.database import get_session_factory, set_tenant_context
 from app.core.logging import get_logger
 from app.embeddings.providers import get_embedding_provider
+from app.indexing.lexical_store import synchronize_document
 from app.indexing.manager import get_index_manager
 from app.indexing.pgvector_store import upsert_pgvector_embedding
 from app.knowledge_graph.graph import index_chunk_into_kg, remove_stale_kg_versions
@@ -37,68 +38,9 @@ from app.monitoring.metrics import ACTIVE_INGESTION_JOBS, INGESTION_JOBS_TOTAL
 from app.parsing.parsers import parse_document
 from app.security.authorization import bump_tenant_permission_version
 from app.storage.object_store import get_object_storage
+from app.workers.leases import JobClaim, LostLease, claim_next_queued_job, fence, heartbeat
 
 logger = get_logger(__name__)
-
-
-async def claim_next_queued_job(
-    db: AsyncSession,
-    *,
-    worker_id: str | None = None,
-    lease_seconds: int = 300,
-) -> str | None:
-    """Atomically claim one eligible job using `FOR UPDATE SKIP LOCKED` on PostgreSQL."""
-    cfg = get_settings()
-    wid = worker_id or f"worker-{socket.gethostname()}"
-    now = datetime.now(UTC)
-    lease_until = now + timedelta(seconds=lease_seconds)
-
-    if cfg.is_postgres:
-        row = (
-            await db.execute(
-                text(
-                    """
-                    SELECT id FROM ingestion_jobs
-                    WHERE (status = 'UPLOADED' OR (status = 'VALIDATING' AND lease_expires_at < :now))
-                      AND cancel_requested = false
-                      AND available_at <= :now
-                    ORDER BY created_at
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT 1
-                    """
-                ),
-                {"now": now},
-            )
-        ).first()
-        if row is None:
-            return None
-        job_id = str(row[0])
-        await db.execute(
-            update(IngestionJob)
-            .where(IngestionJob.id == job_id)
-            .values(worker_id=wid, lease_expires_at=lease_until, started_at=now)
-        )
-        await db.commit()
-        return job_id
-
-    # Portable atomic claim for SQLite local dev
-    stmt = (
-        select(IngestionJob)
-        .where(
-            IngestionJob.status == DocumentStatus.UPLOADED.value,
-            IngestionJob.cancel_requested.is_(False),
-        )
-        .order_by(IngestionJob.created_at)
-        .limit(1)
-    )
-    job = (await db.execute(stmt)).scalar_one_or_none()
-    if job is None:
-        return None
-    job.worker_id = wid
-    job.lease_expires_at = lease_until
-    job.started_at = now
-    await db.commit()
-    return job.id
 
 
 async def _update_stage(
@@ -110,7 +52,7 @@ async def _update_stage(
     progress: float,
     stage_timings: dict[str, float],
 ) -> bool:
-    await db.refresh(job)
+    await fence(db, db.info["claim"])
     if job.cancel_requested:
         job.status = DocumentStatus.CANCELLED.value
         job.completed_at = datetime.now(UTC)
@@ -131,10 +73,23 @@ async def _update_stage(
     return True
 
 
-async def process_ingestion_job(job_id: str, settings: Settings | None = None) -> None:
+async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | None = None) -> None:
     """Execute end-to-end ingestion lifecycle with atomic, monotonic revision activation."""
     cfg = settings or get_settings()
     factory = get_session_factory()
+    if isinstance(job_id, JobClaim):
+        claim = job_id
+    else:
+        if cfg.ingestion_mode == "durable":
+            raise ValueError("Durable processing requires a verified queue claim.")
+        async with factory() as claim_db:
+            claimed = await claim_next_queued_job(claim_db, job_id=job_id, lease_seconds=cfg.worker_lease_seconds)
+        if claimed is None:
+            return
+        claim = claimed
+    job_id = claim.id
+    stop_heartbeat = asyncio.Event()
+    renewal = asyncio.create_task(heartbeat(claim, stop_heartbeat))
     storage = get_object_storage(cfg)
     embedder = get_embedding_provider(cfg)
     contextualizer = get_contextualizer(cfg)
@@ -148,6 +103,8 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
 
     try:
         async with factory() as db:
+            await set_tenant_context(db, claim.tenant_id)
+            db.info["claim"] = claim
             job = (await db.execute(select(IngestionJob).where(IngestionJob.id == job_id))).scalar_one_or_none()
             if job is None or job.cancel_requested:
                 return
@@ -161,8 +118,12 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                 await db.commit()
                 return
 
-            job.attempts += 1
-            job.started_at = datetime.now(UTC)
+            await fence(db, claim)
+            # A retry restarts deterministically. Partial sections from earlier stage
+            # commits are removed; chunks and vectors are committed only at activation.
+            await db.execute(delete(DocumentSection).where(DocumentSection.document_version_id == ver.id))
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_version_id == ver.id))
+            ver.index_generation = cfg.index_generation
 
             try:
                 # 1. VALIDATING
@@ -258,8 +219,9 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                 if not await _update_stage(db, job, doc, ver, DocumentStatus.INDEXING, 0.92, stage_timings):
                     return
 
-                await db.refresh(doc)
-                if ver.version_number < doc.active_version:
+                await fence(db, claim)
+                await db.refresh(doc, with_for_update=True)
+                if doc.is_deleted or ver.version_number < doc.active_version:
                     job.status = DocumentStatus.CANCELLED.value
                     job.error_message = f"Superseded by newer active version v{doc.active_version}."
                     job.completed_at = datetime.now(UTC)
@@ -325,6 +287,8 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                             chunk_id=draft.chunk_id,
                             tenant_id=doc.tenant_id,
                             model_version=embedder.model_name,
+                            provider=embedder.provider_name,
+                            index_generation=cfg.index_generation,
                             variant="original",
                             dimension=len(std_v),
                             vector_json=std_v,
@@ -336,6 +300,8 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                             chunk_id=draft.chunk_id,
                             tenant_id=doc.tenant_id,
                             model_version=embedder.model_name,
+                            provider=embedder.provider_name,
+                            index_generation=cfg.index_generation,
                             variant="contextual",
                             dimension=len(ctx_v),
                             vector_json=ctx_v,
@@ -345,10 +311,14 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                     if cfg.is_postgres:
                         await db.flush()
                         await upsert_pgvector_embedding(
-                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name, variant="original", vector=std_v
+                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name,
+                            variant="original", vector=std_v, provider=embedder.provider_name,
+                            index_generation=cfg.index_generation,
                         )
                         await upsert_pgvector_embedding(
-                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name, variant="contextual", vector=ctx_v
+                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name,
+                            variant="contextual", vector=ctx_v, provider=embedder.provider_name,
+                            index_generation=cfg.index_generation,
                         )
                     if cfg.feature_knowledge_graph and not draft.is_parent_chunk:
                         await index_chunk_into_kg(
@@ -360,6 +330,9 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                             original_text=draft.original_text,
                         )
 
+                if cfg.is_postgres:
+                    await db.flush()
+                    await synchronize_document(db, doc.tenant_id, doc.id)
                 # Atomic swap + purge superseded KG edges + transactional outbox event
                 await db.execute(
                     update(DocumentVersion)
@@ -428,14 +401,23 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                 INGESTION_JOBS_TOTAL.labels(status=DocumentStatus.READY.value).inc()
                 logger.info("Ingestion job completed", extra={"event": "ingestion_ready", "tenant_id": doc.tenant_id})
 
+            except LostLease:
+                await db.rollback()
+                return
             except Exception as exc:
                 if committed_activation:
                     return
                 await db.rollback()
                 async with factory() as err_db:
+                    await set_tenant_context(err_db, claim.tenant_id)
+                    try:
+                        await fence(err_db, claim)
+                    except LostLease:
+                        return
                     ejob = (await err_db.execute(select(IngestionJob).where(IngestionJob.id == job_id))).scalar_one_or_none()
                     if ejob:
-                        ejob.status = DocumentStatus.FAILED.value
+                        ejob.status = DocumentStatus.FAILED.value if ejob.attempts < ejob.max_attempts else DocumentStatus.DEAD_LETTER.value
+                        ejob.available_at = datetime.now(UTC) + timedelta(seconds=min(300, 5 * 2 ** ejob.attempts))
                         ejob.error_message = str(exc)[:1000]
                         ejob.lease_expires_at = None
                         ejob.completed_at = datetime.now(UTC)
@@ -465,4 +447,8 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                 INGESTION_JOBS_TOTAL.labels(status=DocumentStatus.FAILED.value).inc()
                 logger.error("Ingestion job %s failed at %s: %s", job_id, current_stage, exc)
     finally:
+        stop_heartbeat.set()
+        renewal.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await renewal
         ACTIVE_INGESTION_JOBS.dec()

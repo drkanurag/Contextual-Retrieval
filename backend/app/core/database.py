@@ -11,13 +11,26 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, Session
 
 from app.config.settings import Settings, get_settings
 
 
 class Base(DeclarativeBase):
     """Declarative base for all ORM models."""
+
+
+class TenantSession(Session):
+    """A session retains its verified identity across transaction boundaries."""
+
+
+@event.listens_for(TenantSession, "after_begin")
+def _apply_tenant(session, transaction, connection):  # type: ignore[no-untyped-def]
+    if connection.dialect.name == "postgresql":
+        connection.execute(
+            text("SELECT set_config('app.current_tenant_id', :tenant_id, true)"),
+            {"tenant_id": session.info.get("tenant_id", "")},
+        )
 
 
 _engine: AsyncEngine | None = None
@@ -51,6 +64,7 @@ def init_engine(settings: Settings | None = None) -> AsyncEngine:
     _session_factory = async_sessionmaker(
         bind=_engine,
         class_=AsyncSession,
+        sync_session_class=TenantSession,
         expire_on_commit=False,
         autoflush=False,
     )
@@ -76,8 +90,11 @@ async def set_tenant_context(session: AsyncSession, tenant_id: str) -> None:
     Safe across connection pool reuse because `is_local=true` scopes the setting
     strictly to the active transaction. Must be reapplied after commit/rollback.
     """
-    cfg = get_settings()
-    if cfg.is_postgres or cfg.db_enforce_rls_context:
+    previous = session.info.get("tenant_id")
+    if previous and previous != tenant_id:
+        raise ValueError("A session cannot switch tenant identity.")
+    session.info["tenant_id"] = tenant_id
+    if session.get_bind().dialect.name == "postgresql":
         await session.execute(
             text("SELECT set_config('app.current_tenant_id', :tenant_id, true)"),
             {"tenant_id": tenant_id},

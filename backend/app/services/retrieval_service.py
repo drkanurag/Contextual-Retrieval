@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +16,7 @@ from app.core.cache import get_cache
 from app.core.database import set_tenant_context
 from app.core.hashing import build_cache_key
 from app.embeddings.providers import get_embedding_provider
+from app.indexing.lexical_store import search_bm25
 from app.indexing.manager import get_index_manager
 from app.indexing.pgvector_store import search_pgvector
 from app.models.entities import (
@@ -107,8 +109,38 @@ async def execute_retrieval_pipeline(
     )
     cached_hits = cache.get(cache_key)
     if cached_hits is not None:
-        # Defense-in-depth: re-filter cached hits against current authorized set
-        safe_cached = [h for h in cached_hits if h.get("document_id") in auth_set]
+        # Defense-in-depth: revalidate document, active revision, chunk identity and generation.
+        cached_chunk_ids = [str(h.get("chunk_id", "")) for h in cached_hits if h.get("chunk_id")]
+        live_rows = (
+            await db.execute(
+                select(DocumentChunk.chunk_id, DocumentChunk.document_id,
+                       DocumentChunk.document_version, DocumentChunk.document_version_id,
+                       DocumentVersion.index_generation)
+                .join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id)
+                .join(Document, DocumentChunk.document_id == Document.id)
+                .where(
+                    DocumentChunk.chunk_id.in_(cached_chunk_ids),
+                    DocumentChunk.tenant_id == user.tenant_id,
+                    DocumentChunk.document_id.in_(auth_set),
+                    Document.is_deleted.is_(False),
+                    Document.status == DocumentStatus.READY.value,
+                    DocumentVersion.is_active.is_(True),
+                    DocumentVersion.index_generation == cfg.index_generation,
+                )
+            )
+        ).all()
+        live = {
+            str(row[0]): (str(row[1]), int(row[2]), str(row[4]))
+            for row in live_rows
+        }
+        safe_cached = [
+            h for h in cached_hits
+            if h.get("document_id") in auth_set
+            and h.get("chunk_id") in live
+            and live[str(h["chunk_id"])][0] == h.get("document_id")
+            and live[str(h["chunk_id"])][1] == h.get("document_version")
+            and live[str(h["chunk_id"])][2] == cfg.index_generation
+        ]
         CACHE_EVENTS_TOTAL.labels(outcome="hit").inc()
         elapsed = round((time.perf_counter() - t_start) * 1000.0, 3)
         run = RetrievalRun(
@@ -160,29 +192,36 @@ async def execute_retrieval_pipeline(
     idx_mgr = get_index_manager()
     if cfg.is_postgres:
         # Production path: execute HNSW-indexed cosine-distance search directly in PostgreSQL
-        q_vec = embedder.embed_query(pq.effective_query)
         variant = "contextual" if mode.startswith("contextual_") else "original"
-        t_pg = time.perf_counter()
-        pg_hits = await search_pgvector(
-            db,
-            query_vector=q_vec,
-            tenant_id=user.tenant_id,
-            authorized_doc_ids=auth_set,
-            model_version=embedder.model_name,
-            variant=variant,
-            top_k=max(top_k, cfg.reranker_top_n if use_reranker else top_k),
-            min_score=cfg.retrieval_min_dense_similarity,
-        )
-        pg_ms = round((time.perf_counter() - t_pg) * 1000.0, 3)
+        use_dense = mode in ("dense", "hybrid", "contextual_dense", "contextual_hybrid")
         use_bm25 = mode in ("bm25", "hybrid", "contextual_bm25", "contextual_hybrid")
-        if use_bm25:
-            await idx_mgr.hydrate_from_db(db)
-            bm25_idx = idx_mgr.bm25_contextual if mode.startswith("contextual_") else idx_mgr.bm25_standard
-            t_b = time.perf_counter()
-            bm25_hits = bm25_idx.search(
-                pq.effective_query,
+        pg_hits = []
+        stage_ms: dict[str, float] = {}
+        if use_dense:
+            q_vec = await asyncio.to_thread(embedder.embed_query, pq.effective_query)
+            t_pg = time.perf_counter()
+            pg_hits = await search_pgvector(
+                db,
+                query_vector=q_vec,
                 tenant_id=user.tenant_id,
                 authorized_doc_ids=auth_set,
+                model_version=embedder.model_name,
+                variant=variant,
+                top_k=max(top_k, cfg.reranker_top_n if use_reranker else top_k),
+                min_score=cfg.retrieval_min_dense_similarity,
+                provider=embedder.provider_name,
+                index_generation=cfg.index_generation,
+            )
+            stage_ms["pgvector_ms"] = round((time.perf_counter() - t_pg) * 1000.0, 3)
+        if use_bm25:
+            t_b = time.perf_counter()
+            bm25_hits = await search_bm25(
+                db,
+                query=pq.effective_query,
+                tenant_id=user.tenant_id,
+                authorized_doc_ids=auth_set,
+                variant=variant,
+                generation=cfg.index_generation,
                 top_k=max(top_k * 3, 30),
             )
             bm25_ms = round((time.perf_counter() - t_b) * 1000.0, 3)
@@ -190,7 +229,7 @@ async def execute_retrieval_pipeline(
 
             ranked_lists = []
             weights = []
-            if pg_hits and mode != "bm25" and mode != "contextual_bm25":
+            if pg_hits:
                 ranked_lists.append([h.chunk_id for h in pg_hits])
                 weights.append(eff_dw)
             if bm25_hits:
@@ -212,7 +251,7 @@ async def execute_retrieval_pipeline(
                 )
                 for i, (cid, sc) in enumerate(fused_pairs[: max(top_k, cfg.reranker_top_n)], start=1)
             ]
-            stage_ms = {"pgvector_ms": pg_ms, "bm25_ms": bm25_ms}
+            stage_ms["bm25_ms"] = bm25_ms
         else:
             pg_candidates = [
                 FusedCandidate(
@@ -224,7 +263,6 @@ async def execute_retrieval_pipeline(
                 )
                 for h in pg_hits
             ]
-            stage_ms = {"pgvector_ms": pg_ms}
         candidates = pg_candidates
         used_ctx_index = mode.startswith("contextual_")
     else:

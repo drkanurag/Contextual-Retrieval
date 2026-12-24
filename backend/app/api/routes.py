@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 import secrets
@@ -485,7 +486,7 @@ async def upload_document(
     db.add(doc)
     await db.flush()
     storage_key = f"{user.tenant_id}/{doc.id}/v1/{clean_name}"
-    storage.put(storage_key, raw, content_type=mime)
+    await asyncio.to_thread(storage.put, storage_key, raw, content_type=mime)
     doc.storage_key = storage_key
 
     ver = DocumentVersion(
@@ -521,11 +522,11 @@ async def upload_document(
     )
     await db.commit()
 
-    if sync:
+    if sync and settings.ingestion_mode == "inline":
         await process_ingestion_job(job.id, settings)
         await db.refresh(doc)
         await db.refresh(job)
-    else:
+    elif settings.ingestion_mode == "inline":
         background_tasks.add_task(process_ingestion_job, job.id, settings)
 
     return {"document": _to_doc_summary(doc), "job": _to_job_summary(job)}
@@ -745,10 +746,10 @@ async def reindex_document(
     await record_audit_event(db, tenant_id=user.tenant_id, actor_user_id=user.id, action="document.reindex", resource_type="document", resource_id=doc.id, details={"version": next_ver_num})
     await db.commit()
 
-    if sync:
+    if sync and settings.ingestion_mode == "inline":
         await process_ingestion_job(job.id, settings)
         await db.refresh(job)
-    else:
+    elif settings.ingestion_mode == "inline":
         background_tasks.add_task(process_ingestion_job, job.id, settings)
     return {"document_id": doc.id, "new_version": next_ver_num, "job": _to_job_summary(job)}
 

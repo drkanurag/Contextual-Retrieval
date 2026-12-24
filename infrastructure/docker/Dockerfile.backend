@@ -12,8 +12,10 @@ COPY backend/app backend/app
 COPY backend/alembic.ini backend/alembic.ini
 COPY backend/migrations backend/migrations
 COPY research/evaluation_datasets research/evaluation_datasets
+COPY research/benchmarks/latest_benchmark_results.json research/benchmarks/latest_benchmark_results.json
+COPY scripts scripts
 
-RUN pip install --upgrade pip && pip install "./backend[parsers]" \
+RUN pip install --upgrade pip && pip install "./backend[parsers,postgres,storage_cache]" \
     && useradd --create-home --shell /bin/bash appuser \
     && mkdir -p /app/data/object_storage && chown -R appuser:appuser /app
 
@@ -26,3 +28,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')" || exit 1
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+FROM base AS neural
+USER root
+RUN pip install "./backend[neural]"
+USER appuser
+
+FROM base AS production
