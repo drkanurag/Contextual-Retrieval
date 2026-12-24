@@ -46,9 +46,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             factory = get_session_factory()
             async with factory() as db:
                 await seed_database(db, cfg)
-        factory = get_session_factory()
-        async with factory() as db:
-            await get_index_manager().hydrate_from_db(db, force=True)
+        if not cfg.is_postgres:
+            factory = get_session_factory()
+            async with factory() as db:
+                await get_index_manager().hydrate_from_db(db, force=True)
         logger.info("Contextual Retrieval AI Platform started (env=%s)", cfg.app_env)
         yield
         await dispose_engine()

@@ -1,7 +1,6 @@
 """Allowlisted read-only structured SQL & Industrial Intelligence query engine.
 
-Provides exact deterministic SQL counts, event timelines, chattering alarm queries,
-asset hierarchy lookups, and maintenance history with strict tenant isolation.
+Uses independently named and typed SQLAlchemy statements for strict mypy safety.
 """
 
 from __future__ import annotations
@@ -42,25 +41,25 @@ async def execute_structured_query(
     safe_limit = max(1, min(int(limit), 200))
 
     if template == "alarm_summary_by_priority":
-        stmt = (
+        count_stmt = (
             select(IndustrialAlarmEvent.priority, func.count(IndustrialAlarmEvent.id))
             .where(IndustrialAlarmEvent.tenant_id == tenant_id)
             .group_by(IndustrialAlarmEvent.priority)
         )
         if asset_code:
-            stmt = stmt.where(IndustrialAlarmEvent.asset_code == asset_code)
-        rows = (await db.execute(stmt)).all()
-        total = sum(int(c) for _, c in rows)
+            count_stmt = count_stmt.where(IndustrialAlarmEvent.asset_code == asset_code)
+        count_rows = (await db.execute(count_stmt)).all()
+        total = sum(int(c) for _, c in count_rows)
         return {
             "template": template,
             "method": "deterministic_sql",
             "total_alarms": total,
-            "rows": [{"priority": p, "count": int(c)} for p, c in rows],
+            "rows": [{"priority": p, "count": int(c)} for p, c in count_rows],
             "provenance": "industrial_alarm_events",
         }
 
     if template == "chattering_alarms":
-        stmt = (
+        chattering_stmt = (
             select(IndustrialAlarmEvent)
             .where(
                 IndustrialAlarmEvent.tenant_id == tenant_id,
@@ -70,12 +69,12 @@ async def execute_structured_query(
             .limit(safe_limit)
         )
         if asset_code:
-            stmt = stmt.where(IndustrialAlarmEvent.asset_code == asset_code)
-        events = (await db.execute(stmt)).scalars().all()
+            chattering_stmt = chattering_stmt.where(IndustrialAlarmEvent.asset_code == asset_code)
+        chattering_events = (await db.execute(chattering_stmt)).scalars().all()
         return {
             "template": template,
             "method": "deterministic_sql",
-            "count": len(events),
+            "count": len(chattering_events),
             "rows": [
                 {
                     "id": e.id,
@@ -85,27 +84,27 @@ async def execute_structured_query(
                     "message": e.message,
                     "occurred_at": e.occurred_at.isoformat(),
                 }
-                for e in events
+                for e in chattering_events
             ],
             "provenance": "industrial_alarm_events",
         }
 
     if template == "alarms_by_asset":
-        stmt = (
+        alarm_stmt = (
             select(IndustrialAlarmEvent)
             .where(IndustrialAlarmEvent.tenant_id == tenant_id)
             .order_by(desc(IndustrialAlarmEvent.occurred_at))
             .limit(safe_limit)
         )
         if asset_code:
-            stmt = stmt.where(IndustrialAlarmEvent.asset_code == asset_code)
+            alarm_stmt = alarm_stmt.where(IndustrialAlarmEvent.asset_code == asset_code)
         if priority:
-            stmt = stmt.where(IndustrialAlarmEvent.priority == priority.lower())
-        events = (await db.execute(stmt)).scalars().all()
+            alarm_stmt = alarm_stmt.where(IndustrialAlarmEvent.priority == priority.lower())
+        alarm_events = (await db.execute(alarm_stmt)).scalars().all()
         return {
             "template": template,
             "method": "deterministic_sql",
-            "count": len(events),
+            "count": len(alarm_events),
             "rows": [
                 {
                     "id": e.id,
@@ -117,14 +116,14 @@ async def execute_structured_query(
                     "message": e.message,
                     "occurred_at": e.occurred_at.isoformat(),
                 }
-                for e in events
+                for e in alarm_events
             ],
             "provenance": "industrial_alarm_events",
         }
 
     if template == "asset_hierarchy":
-        stmt = select(IndustrialAsset).where(IndustrialAsset.tenant_id == tenant_id).limit(safe_limit)
-        assets = (await db.execute(stmt)).scalars().all()
+        asset_stmt = select(IndustrialAsset).where(IndustrialAsset.tenant_id == tenant_id).limit(safe_limit)
+        assets = (await db.execute(asset_stmt)).scalars().all()
         return {
             "template": template,
             "method": "deterministic_sql",
@@ -143,20 +142,19 @@ async def execute_structured_query(
             "provenance": "industrial_assets",
         }
 
-    # maintenance_history
-    stmt = (
+    maintenance_stmt = (
         select(MaintenanceRecord)
         .where(MaintenanceRecord.tenant_id == tenant_id)
         .order_by(desc(MaintenanceRecord.performed_at))
         .limit(safe_limit)
     )
     if asset_code:
-        stmt = stmt.where(MaintenanceRecord.asset_code == asset_code)
-    records = (await db.execute(stmt)).scalars().all()
+        maintenance_stmt = maintenance_stmt.where(MaintenanceRecord.asset_code == asset_code)
+    maintenance_records = (await db.execute(maintenance_stmt)).scalars().all()
     return {
         "template": template,
         "method": "deterministic_sql",
-        "count": len(records),
+        "count": len(maintenance_records),
         "rows": [
             {
                 "work_order_id": r.work_order_id,
@@ -165,7 +163,7 @@ async def execute_structured_query(
                 "summary": r.summary,
                 "performed_at": r.performed_at.isoformat(),
             }
-            for r in records
+            for r in maintenance_records
         ],
         "provenance": "maintenance_records",
     }

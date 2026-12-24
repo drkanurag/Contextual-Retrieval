@@ -16,6 +16,7 @@ from app.core.database import set_tenant_context
 from app.core.hashing import build_cache_key
 from app.embeddings.providers import get_embedding_provider
 from app.indexing.manager import get_index_manager
+from app.indexing.pgvector_store import search_pgvector
 from app.models.entities import (
     Document,
     DocumentChunk,
@@ -124,7 +125,8 @@ async def execute_retrieval_pipeline(
         )
         db.add(run)
         await db.commit()
-        sources = [
+        await set_tenant_context(db, user.tenant_id)
+        cached_sources = [
             AssembledSource(
                 source_id=h["source_id"],
                 chunk_id=h["chunk_id"],
@@ -145,7 +147,7 @@ async def execute_retrieval_pipeline(
         return RetrievalPipelineOutput(
             retrieval_run_id=run.id,
             processed_query=pq,
-            sources=sources,
+            sources=cached_sources,
             hits=safe_cached,
             cache_hit=True,
             used_reranker_fallback=False,
@@ -156,25 +158,94 @@ async def execute_retrieval_pipeline(
 
     CACHE_EVENTS_TOTAL.labels(outcome="miss").inc()
     idx_mgr = get_index_manager()
-    await idx_mgr.hydrate_from_db(db)
+    if cfg.is_postgres:
+        # Production path: execute HNSW-indexed cosine-distance search directly in PostgreSQL
+        q_vec = embedder.embed_query(pq.effective_query)
+        variant = "contextual" if mode.startswith("contextual_") else "original"
+        t_pg = time.perf_counter()
+        pg_hits = await search_pgvector(
+            db,
+            query_vector=q_vec,
+            tenant_id=user.tenant_id,
+            authorized_doc_ids=auth_set,
+            model_version=embedder.model_name,
+            variant=variant,
+            top_k=max(top_k, cfg.reranker_top_n if use_reranker else top_k),
+            min_score=cfg.retrieval_min_dense_similarity,
+        )
+        pg_ms = round((time.perf_counter() - t_pg) * 1000.0, 3)
+        use_bm25 = mode in ("bm25", "hybrid", "contextual_bm25", "contextual_hybrid")
+        if use_bm25:
+            await idx_mgr.hydrate_from_db(db)
+            bm25_idx = idx_mgr.bm25_contextual if mode.startswith("contextual_") else idx_mgr.bm25_standard
+            t_b = time.perf_counter()
+            bm25_hits = bm25_idx.search(
+                pq.effective_query,
+                tenant_id=user.tenant_id,
+                authorized_doc_ids=auth_set,
+                top_k=max(top_k * 3, 30),
+            )
+            bm25_ms = round((time.perf_counter() - t_b) * 1000.0, 3)
+            from app.retrieval.hybrid import reciprocal_rank_fusion
 
-    hybrid_res = await run_hybrid_retrieval(
-        processed_query=pq,
-        tenant_id=user.tenant_id,
-        authorized_doc_ids=auth_set,
-        index_manager=idx_mgr,
-        embedding_provider=embedder,
-        top_k=max(top_k, cfg.reranker_top_n if use_reranker else top_k),
-        dense_weight=eff_dw,
-        bm25_weight=eff_bw,
-        rrf_k=eff_k,
-        min_dense_similarity=cfg.retrieval_min_dense_similarity,
-        min_score_threshold=cfg.retrieval_min_score_threshold,
-        mode=mode,
-    )
-
-    stage_ms = dict(hybrid_res.stage_latencies_ms)
-    candidates: list[FusedCandidate] = hybrid_res.candidates
+            ranked_lists = []
+            weights = []
+            if pg_hits and mode != "bm25" and mode != "contextual_bm25":
+                ranked_lists.append([h.chunk_id for h in pg_hits])
+                weights.append(eff_dw)
+            if bm25_hits:
+                ranked_lists.append([h.chunk_id for h in bm25_hits])
+                weights.append(eff_bw)
+            fused_pairs = reciprocal_rank_fusion(ranked_lists, weights=weights, k=eff_k) if ranked_lists else []
+            d_map = {h.chunk_id: h for h in pg_hits}
+            b_map = {h.chunk_id: h for h in bm25_hits}
+            pg_candidates = [
+                FusedCandidate(
+                    chunk_id=cid,
+                    dense_rank=d_map[cid].rank if cid in d_map else None,
+                    dense_score=d_map[cid].score if cid in d_map else None,
+                    bm25_rank=b_map[cid].rank if cid in b_map else None,
+                    bm25_score=b_map[cid].score if cid in b_map else None,
+                    rrf_score=round(sc, 6),
+                    final_rank=i,
+                    matched_terms=b_map[cid].matched_terms if cid in b_map else [],
+                )
+                for i, (cid, sc) in enumerate(fused_pairs[: max(top_k, cfg.reranker_top_n)], start=1)
+            ]
+            stage_ms = {"pgvector_ms": pg_ms, "bm25_ms": bm25_ms}
+        else:
+            pg_candidates = [
+                FusedCandidate(
+                    chunk_id=h.chunk_id,
+                    dense_rank=h.rank,
+                    dense_score=h.score,
+                    rrf_score=h.score,
+                    final_rank=h.rank,
+                )
+                for h in pg_hits
+            ]
+            stage_ms = {"pgvector_ms": pg_ms}
+        candidates = pg_candidates
+        used_ctx_index = mode.startswith("contextual_")
+    else:
+        await idx_mgr.hydrate_from_db(db)
+        hybrid_res = await run_hybrid_retrieval(
+            processed_query=pq,
+            tenant_id=user.tenant_id,
+            authorized_doc_ids=auth_set,
+            index_manager=idx_mgr,
+            embedding_provider=embedder,
+            top_k=max(top_k, cfg.reranker_top_n if use_reranker else top_k),
+            dense_weight=eff_dw,
+            bm25_weight=eff_bw,
+            rrf_k=eff_k,
+            min_dense_similarity=cfg.retrieval_min_dense_similarity,
+            min_score_threshold=cfg.retrieval_min_score_threshold,
+            mode=mode,
+        )
+        stage_ms = dict(hybrid_res.stage_latencies_ms)
+        candidates = hybrid_res.candidates
+        used_ctx_index = hybrid_res.used_contextual_index
 
     chunk_rows: dict[str, DocumentChunk] = {}
     if candidates:
@@ -204,7 +275,7 @@ async def execute_retrieval_pipeline(
                 candidate=c,
                 text=(
                     chunk_rows[c.chunk_id].contextualized_text
-                    if hybrid_res.used_contextual_index
+                    if used_ctx_index
                     else chunk_rows[c.chunk_id].original_text
                 ),
                 title=chunk_rows[c.chunk_id].document_title,
@@ -280,7 +351,8 @@ async def execute_retrieval_pipeline(
         intent=pq.intent.value,
         config_json={
             "mode": mode,
-            "used_contextual_index": hybrid_res.used_contextual_index,
+            "used_contextual_index": used_ctx_index,
+            "vector_backend": "pgvector" if cfg.is_postgres else "in_memory",
             "top_k": top_k,
             "use_reranker": use_reranker,
             "dense_weight": eff_dw,
@@ -313,6 +385,7 @@ async def execute_retrieval_pipeline(
             )
         )
     await db.commit()
+    await set_tenant_context(db, user.tenant_id)
 
     cache.set(cache_key, hits, ttl_seconds=cfg.cache_default_ttl_seconds)
     RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()

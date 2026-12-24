@@ -73,8 +73,8 @@ def upgrade() -> None:
             bind.execute(
                 text(
                     f"CREATE POLICY tenant_isolation ON {tbl} "
-                    "USING (tenant_id = current_setting('app.current_tenant_id', true)) "
-                    "WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));"
+                    "USING (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')) "
+                    "WITH CHECK (tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), ''));"
                 )
             )
 

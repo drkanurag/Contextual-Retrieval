@@ -3,13 +3,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TokenResponse, UserSummary } from "@/lib/types";
-import {
-  apiFetch,
-  clearAuthSession,
-  getStoredToken,
-  setAuthSession,
-  setUnauthorizedHandler,
-} from "@/lib/api";
+import { apiFetch, setUnauthorizedHandler } from "@/lib/api";
 
 interface AuthContextValue {
   user: UserSummary | null;
@@ -53,7 +47,6 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<"light" | "dark">("light");
 
   const clearSessionState = useCallback(() => {
-    clearAuthSession();
     setUser(null);
     queryClient.cancelQueries();
     queryClient.clear();
@@ -71,12 +64,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
     setTheme(active);
     document.documentElement.classList.toggle("dark", active === "dark");
 
-    // Validate stored session against server before trusting identity
-    const token = getStoredToken();
-    if (!token) {
-      setReady(true);
-      return;
-    }
+    // Always validate server-side HttpOnly cookie session on mount
     apiFetch<UserSummary>("/auth/me")
       .then((serverUser) => setUser(serverUser))
       .catch(() => clearSessionState())
@@ -86,7 +74,6 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     (session: TokenResponse) => {
       queryClient.clear();
-      setAuthSession(session);
       setUser(session.user);
     },
     [queryClient]

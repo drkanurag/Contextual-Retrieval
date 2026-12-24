@@ -127,7 +127,8 @@ def detect_conflicting_evidence(sources: list[AssembledSource]) -> list[str]:
             src_b, sent_b, tok_b, num_b = doc_sentences[j]
             if src_a.document_id == src_b.document_id:
                 continue
-            pair_key = tuple(sorted((src_a.source_id, src_b.source_id)))
+            first_sid, second_sid = sorted((src_a.source_id, src_b.source_id))
+            pair_key: tuple[str, str] = (first_sid, second_sid)
             if pair_key in seen_pairs:
                 continue
             overlap = len(tok_a & tok_b) / max(len(tok_a | tok_b), 1)

@@ -1,11 +1,8 @@
 import type { QueryResponse, TokenResponse, UserSummary } from "./types";
 
 // Same-origin production API route proxied by Next.js rewrites or reverse proxy.
-// Browsers never call hardcoded localhost:8000 in hosted deployments.
+// Authentication uses HttpOnly cookies + CSRF double-submit header — NO JWT in localStorage.
 export const API_BASE = "/api/v1";
-
-const TOKEN_KEY = "ctx_ret_access_token";
-const USER_KEY = "ctx_ret_user";
 
 type UnauthorizedListener = () => void;
 let unauthorizedListener: UnauthorizedListener | null = null;
@@ -14,32 +11,24 @@ export function setUnauthorizedHandler(fn: UnauthorizedListener | null): void {
   unauthorizedListener = fn;
 }
 
+function readCookie(name: string): string | null {
+  if (typeof document === "undefined") return null;
+  const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+// Backwards-compatible no-op stubs ensuring JWTs are never persisted to localStorage
 export function getStoredToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return window.localStorage.getItem(TOKEN_KEY);
+  return null;
 }
-
 export function getStoredUser(): UserSummary | null {
-  if (typeof window === "undefined") return null;
-  const raw = window.localStorage.getItem(USER_KEY);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as UserSummary;
-  } catch {
-    return null;
-  }
+  return null;
 }
-
-export function setAuthSession(session: TokenResponse): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(TOKEN_KEY, session.access_token);
-  window.localStorage.setItem(USER_KEY, JSON.stringify(session.user));
+export function setAuthSession(_session: TokenResponse): void {
+  // Server sets HttpOnly `access_token` cookie and readable `csrf_token` cookie.
 }
-
 export function clearAuthSession(): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.removeItem(TOKEN_KEY);
-  window.localStorage.removeItem(USER_KEY);
+  // Server clears cookies on `/api/v1/auth/logout`.
 }
 
 export function formatBytes(bytes: number): string {
@@ -58,23 +47,29 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch<T>(
-  path: string,
-  options: RequestInit = {}
-): Promise<T> {
-  const token = getStoredToken();
+function buildHeaders(options: RequestInit): Headers {
   const headers = new Headers(options.headers);
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
+  const method = (options.method || "GET").toUpperCase();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    const csrf = readCookie("csrf_token");
+    if (csrf && !headers.has("X-CSRF-Token")) {
+      headers.set("X-CSRF-Token", csrf);
+    }
   }
   if (!(options.body instanceof FormData) && options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
+  return headers;
+}
 
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: "include",
     ...options,
-    headers,
+    headers: buildHeaders(options),
   });
 
   if (!res.ok) {
@@ -87,8 +82,7 @@ export async function apiFetch<T>(
     } catch {
       // keep fallback
     }
-    if (res.status === 401 && !path.includes("/auth/login") && !path.includes("/auth/register")) {
-      clearAuthSession();
+    if (res.status === 401 && !path.includes("/auth/login") && !path.includes("/auth/register") && !path.includes("/auth/me")) {
       unauthorizedListener?.();
     }
     throw new ApiError(msg, res.status, code);
@@ -140,20 +134,19 @@ export async function streamQuery(
   callbacks: StreamEventCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  const token = getStoredToken();
+  const csrf = readCookie("csrf_token");
   const res = await fetch(`${API_BASE}/query/stream`, {
     method: "POST",
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(csrf ? { "X-CSRF-Token": csrf } : {}),
     },
     body: JSON.stringify(body),
     signal,
   });
 
   if (res.status === 401) {
-    clearAuthSession();
     unauthorizedListener?.();
     throw new ApiError("Session expired. Please sign in again.", 401, "auth_required");
   }

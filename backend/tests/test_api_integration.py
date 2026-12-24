@@ -160,6 +160,26 @@ async def test_permission_revocation_historical_redaction_job_auth_and_duplicate
     assert "dual hardware tokens" not in asst_msgs[0]["content"]
     assert asst_msgs[0]["citations"] == []
 
+    # 6b. Follow-up query inside existing conversation MUST NOT leak revoked historical answer
+    follow = await client.post(
+        "/api/v1/query",
+        headers=analyst_h,
+        json={"query": "Summarize what you previously said about rotation days", "conversation_id": conv_id, "top_k": 5},
+    )
+    assert follow.status_code == 200
+    assert "dual hardware tokens" not in follow.json()["answer"]
+
+    # 6c. Cookie-authenticated mutation without matching X-CSRF-Token MUST be rejected (403)
+    login_cookie = await client.post(
+        "/api/v1/auth/login",
+        json={"email": settings.demo_user_email, "password": settings.demo_user_password},
+    )
+    assert login_cookie.status_code == 200
+    assert "access_token" in login_cookie.cookies
+    assert "csrf_token" in login_cookie.cookies
+    no_csrf = await client.post("/api/v1/conversations", json={"title": "CSRF test"})
+    assert no_csrf.status_code == 403
+
     # 7. Real-stage SSE stream emits stage events & final payload
     stream = await client.post("/api/v1/query/stream", headers=admin_h, json={"query": "ZETA-771 rotation", "top_k": 3})
     assert stream.status_code == 200

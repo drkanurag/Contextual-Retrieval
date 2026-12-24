@@ -8,7 +8,12 @@ import zipfile
 import pytest
 
 from app.chunking.chunkers import ChunkingStrategy, chunk_document
-from app.citations.validator import AssembledSource, excerpt_supported, validate_citations
+from app.citations.validator import (
+    AssembledSource,
+    excerpt_supported,
+    validate_citations,
+    verify_claim_entailment,
+)
 from app.config.settings import Settings
 from app.contextualization.engine import (
     LocalExtractiveContextualizer,
@@ -18,6 +23,7 @@ from app.contextualization.engine import (
 from app.core.cache import MemoryTTLCache
 from app.core.exceptions import UnsupportedFeatureError, ValidationAppError
 from app.core.hashing import build_cache_key, create_chunk_id
+from app.core.resilience import CircuitBreaker, CircuitOpenError
 from app.embeddings.providers import LocalHashedEmbeddingProvider, validate_vectors
 from app.generation.engine import detect_conflicting_evidence
 from app.indexing.bm25 import BM25InvertedIndex
@@ -327,3 +333,34 @@ def test_embeddings_bm25_query_reranker_and_security_guards():
     k1 = build_cache_key(namespace="ret", tenant_id="t1", permission_version=1, index_version="m1", payload={"q": "x"})
     cache.set(k1, {"v": 1})
     assert cache.invalidate_tenant("t1") == 1 and cache.get(k1) is None
+
+
+def test_claim_entailment_and_circuit_breaker():
+    ok, score, _ = verify_claim_entailment(
+        "Maximum bearing temperature must not exceed 85 C.",
+        "Maximum bearing temperature must not exceed 85 C during steady operation.",
+    )
+    assert ok is True and score >= 0.8
+
+    bad_num, _, reason_num = verify_claim_entailment(
+        "Maximum bearing temperature must not exceed 99 C.",
+        "Maximum bearing temperature must not exceed 85 C during steady operation.",
+    )
+    assert bad_num is False and "99" in reason_num
+
+    bad_pol, _, _ = verify_claim_entailment(
+        "Operators must not prime the suction header.",
+        "Operators prime the suction header before startup.",
+    )
+    assert bad_pol is False
+
+    cb = CircuitBreaker(failure_threshold=2, recovery_timeout_seconds=10.0)
+    cb.before_call()
+    cb.record_failure()
+    assert cb.state == "closed"
+    cb.record_failure()
+    assert cb.state == "open"
+    with pytest.raises(CircuitOpenError):
+        cb.before_call()
+    cb.record_success()
+    assert cb.state == "closed"

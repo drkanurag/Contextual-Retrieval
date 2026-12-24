@@ -1,4 +1,4 @@
-"""Strict exact-excerpt citation verification against authorized retrieval outputs."""
+"""Strict exact-excerpt citation verification AND claim-evidence entailment checks."""
 
 from __future__ import annotations
 
@@ -35,23 +35,26 @@ class VerifiedCitation:
     source_location: str
     identity_valid: bool
     excerpt_valid: bool
+    claim_supported: bool
     claim_support_score: float
     verified: bool
 
 
+_NEGATION_RE = re.compile(r"\b(?:not|never|no|none|prohibited|cannot|shall not|must not|disabled)\b", re.IGNORECASE)
+_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
+
+
 def normalize_excerpt(value: str) -> str:
-    """Normalize whitespace and case for deterministic exact-substring citation matching."""
     return re.sub(r"\s+", " ", value.strip()).casefold()
 
 
 def excerpt_supported(excerpt: str, source: str) -> bool:
-    """Return True only if the normalized excerpt appears verbatim inside the source text."""
+    """Return True only if normalized excerpt appears verbatim inside the source text."""
     normalized = normalize_excerpt(excerpt)
     return bool(normalized) and (normalized in normalize_excerpt(source))
 
 
 def compute_claim_support(claim: str, source: str) -> float:
-    """Measure lexical content-term grounding of a sentence against a source passage."""
     c_toks = {w for w in re.findall(r"[a-z0-9_.\-]{3,}", claim.casefold())}
     s_toks = {w for w in re.findall(r"[a-z0-9_.\-]{3,}", source.casefold())}
     if not c_toks:
@@ -59,15 +62,30 @@ def compute_claim_support(claim: str, source: str) -> float:
     return round(len(c_toks & s_toks) / len(c_toks), 4)
 
 
+def verify_claim_entailment(claim: str, source: str) -> tuple[bool, float, str]:
+    """Distinguish verbatim quotation from whether a claim is actually supported by source.
+
+    Checks lexical coverage, numeric fidelity (all numbers in claim must appear in source),
+    and negation/polarity consistency.
+    """
+    score = compute_claim_support(claim, source)
+    src_nums = set(_NUM_RE.findall(source))
+    claim_nums = set(_NUM_RE.findall(claim))
+    missing_nums = claim_nums - src_nums
+    if missing_nums:
+        return False, min(score, 0.35), f"Unsupported number(s) in claim: {', '.join(sorted(missing_nums))}"
+    claim_neg = bool(_NEGATION_RE.search(claim))
+    src_neg = bool(_NEGATION_RE.search(source))
+    if claim_neg and not src_neg and score < 0.85:
+        return False, min(score, 0.4), "Polarity mismatch between claim and cited source."
+    return (score >= 0.5), score, ("ok" if score >= 0.5 else "Insufficient lexical entailment with cited source.")
+
+
 def validate_citations(
     raw_citations: list[dict],
     authorized_sources: list[AssembledSource],
 ) -> tuple[list[VerifiedCitation], list[str]]:
-    """Strictly verify every citation's source identity, version, and verbatim excerpt.
-
-    Never converts an invalid or missing excerpt into a verified citation by
-    silently substituting unrelated source text.
-    """
+    """Strictly verify every citation's identity, document version, verbatim excerpt, and support."""
     source_map = {src.source_id: src for src in authorized_sources}
     verified: list[VerifiedCitation] = []
     rejected: list[str] = []
@@ -97,8 +115,13 @@ def validate_citations(
             rejected.append(f"Citation '{sid}' excerpt is not an exact substring of the authorized source.")
             continue
 
+        claim_text = str(raw.get("claim") or excerpt).strip()
+        supported, support_score, reason = verify_claim_entailment(claim_text, src.original_text)
+        if not supported:
+            rejected.append(f"Citation '{sid}' failed claim entailment: {reason}")
+            continue
+
         seen_ids.add(sid)
-        support = compute_claim_support(excerpt, src.original_text)
         verified.append(
             VerifiedCitation(
                 source_id=src.source_id,
@@ -112,7 +135,8 @@ def validate_citations(
                 source_location=src.source_location,
                 identity_valid=True,
                 excerpt_valid=True,
-                claim_support_score=support,
+                claim_supported=supported,
+                claim_support_score=support_score,
                 verified=True,
             )
         )

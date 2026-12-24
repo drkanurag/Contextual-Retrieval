@@ -19,6 +19,7 @@ from app.core.database import get_session_factory
 from app.core.logging import get_logger
 from app.embeddings.providers import get_embedding_provider
 from app.indexing.manager import get_index_manager
+from app.indexing.pgvector_store import upsert_pgvector_embedding
 from app.knowledge_graph.graph import index_chunk_into_kg, remove_stale_kg_versions
 from app.models.entities import (
     ContextualMetadata,
@@ -341,6 +342,14 @@ async def process_ingestion_job(job_id: str, settings: Settings | None = None) -
                             norm=round(ctx_norm, 6),
                         )
                     )
+                    if cfg.is_postgres:
+                        await db.flush()
+                        await upsert_pgvector_embedding(
+                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name, variant="original", vector=std_v
+                        )
+                        await upsert_pgvector_embedding(
+                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name, variant="contextual", vector=ctx_v
+                        )
                     if cfg.feature_knowledge_graph and not draft.is_parent_chunk:
                         await index_chunk_into_kg(
                             db,

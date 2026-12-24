@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import secrets
 import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -26,9 +27,7 @@ from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, require_admin
-from app.chunking.chunkers import chunk_document
 from app.config.settings import get_settings
-from app.contextualization.engine import LocalExtractiveContextualizer, build_contextualized_text
 from app.core.cache import get_cache
 from app.core.database import check_db_health, get_db, set_tenant_context
 from app.core.exceptions import (
@@ -40,10 +39,11 @@ from app.core.exceptions import (
     ValidationAppError,
 )
 from app.core.hashing import sha256_bytes
-from app.embeddings.providers import LocalHashedEmbeddingProvider, get_embedding_provider
+from app.core.logging import get_logger
+from app.embeddings.providers import get_embedding_provider
 from app.evaluation.metrics import CorpusDoc, EvalItem, run_ablation_benchmark
 from app.generation.engine import generate_grounded_answer, get_llm_provider
-from app.indexing.manager import IndexManager, get_index_manager
+from app.indexing.manager import get_index_manager
 from app.knowledge_graph.graph import get_authorized_subgraph, remove_document_from_kg
 from app.models.entities import (
     AuditLog,
@@ -72,10 +72,6 @@ from app.monitoring.metrics import (
     PERMISSION_DENIALS_TOTAL,
     render_prometheus_metrics,
 )
-from app.parsing.parsers import parse_document
-from app.reranking.reranker import LocalCrossScorerReranker, RerankInput, rerank_candidates
-from app.retrieval.hybrid import run_hybrid_retrieval
-from app.retrieval.query_processor import process_query
 from app.schemas.api import (
     ChunkSummary,
     CitationResponse,
@@ -116,10 +112,13 @@ from app.security.authorization import (
     resolve_authorized_document_ids,
 )
 from app.security.guards import validate_upload_file
+from app.services.demo_service import get_demo_service
 from app.services.retrieval_service import execute_retrieval_pipeline
 from app.storage.object_store import get_object_storage
 from app.structured_retrieval.sql_engine import ALLOWED_TEMPLATES, execute_structured_query
 from app.workers.ingestion_worker import process_ingestion_job
+
+_routes_logger = get_logger(__name__)
 
 api_router = APIRouter()
 health_router = APIRouter()
@@ -224,6 +223,16 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         max_age=cfg.access_token_expire_minutes * 60,
         path="/",
     )
+    # Non-HttpOnly CSRF double-submit cookie for browser cookie-authenticated mutations
+    response.set_cookie(
+        key="csrf_token",
+        value=secrets.token_urlsafe(24),
+        httponly=False,
+        secure=cfg.cookie_secure,
+        samesite=cfg.cookie_samesite,
+        max_age=cfg.access_token_expire_minutes * 60,
+        path="/",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -296,153 +305,20 @@ async def prometheus_metrics(request: Request) -> Response:
 
 @api_router.get("/demo/overview", tags=["Public Demo"])
 async def public_demo_overview() -> dict[str, Any]:
-    """Return clearly labeled synthetic benchmark report & sample queries (zero private data)."""
+    """Return prebuilt immutable synthetic benchmark report & sample queries (zero private data)."""
     cfg = get_settings()
     if not cfg.enable_investor_demo:
         raise UnsupportedFeatureError("Public investor demo is disabled.")
-    report_path = Path(__file__).resolve().parents[3] / "research" / "benchmarks" / "latest_benchmark_results.json"
-    if not report_path.exists():
-        report_path = Path("/app/research/benchmarks/latest_benchmark_results.json")
-    benchmark = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
-
-    corpus_path = _find_benchmark_corpus_path()
-    sample_docs: list[dict[str, str]] = []
-    if corpus_path:
-        raw = json.loads(corpus_path.read_text(encoding="utf-8"))
-        sample_docs = [{"doc_id": d["doc_id"], "title": d["title"]} for d in raw["documents"][:6]]
-
-    return {
-        "synthetic": True,
-        "label": "Synthetic reference dataset for architecture demonstration only (zero private workspace data).",
-        "sample_documents": sample_docs,
-        "sample_queries": [
-            "What is the maximum bearing temperature limit in the SOP and which alarm triggers after 120 seconds?",
-            "How much cash and short-term equivalents did Apex Robotics hold at Q3 2026 quarter end?",
-            "Compare bearing temperature limits between the current PUMP-104B SOP and the legacy 2024 manual",
-            "ALM-309 cavitation alert mitigation procedure",
-        ],
-        "latest_benchmark": benchmark,
-    }
+    return await get_demo_service().get_overview()
 
 
 @api_router.post("/demo/compare", tags=["Public Demo"])
 async def public_demo_compare(payload: SearchRequest) -> dict[str, Any]:
-    """Run live side-by-side Traditional vs Contextual Retrieval on the isolated synthetic corpus."""
+    """Run live side-by-side comparison against the prebuilt immutable demo index."""
     cfg = get_settings()
     if not cfg.enable_investor_demo:
         raise UnsupportedFeatureError("Public investor demo is disabled.")
-    corpus_path = _find_benchmark_corpus_path()
-    if not corpus_path:
-        raise NotFoundError("Demo synthetic corpus is not available.")
-
-    raw = json.loads(corpus_path.read_text(encoding="utf-8"))
-    embedder = LocalHashedEmbeddingProvider()
-    contextualizer = LocalExtractiveContextualizer()
-    reranker = LocalCrossScorerReranker()
-    idx_mgr = IndexManager()
-    tenant_id = "public-demo-isolated"
-    authorized_docs = {d["doc_id"] for d in raw["documents"]}
-    chunk_meta: dict[str, dict[str, Any]] = {}
-
-    for d in raw["documents"]:
-        parsed = parse_document(filename=f"{d['doc_id']}.md", extension=".md", content=d["content"].encode("utf-8"), title=d["title"])
-        drafts = chunk_document(
-            parsed=parsed,
-            document_id=d["doc_id"],
-            document_version=1,
-            tenant_id=tenant_id,
-            source_id=d["doc_id"],
-            strategy="structure_aware",
-            chunk_size=380,
-            chunk_overlap=48,
-        )
-        for i, ch in enumerate(drafts):
-            neighbor = (drafts[i - 1].original_text[-400:] if i > 0 else "") + "\n" + (drafts[i + 1].original_text[:400] if i + 1 < len(drafts) else "")
-            ctx_json, _, _ = await contextualizer.contextualize(
-                document_title=ch.document_title,
-                document_excerpt=parsed.full_text[:4000],
-                section_heading=ch.section_heading,
-                page_number=ch.page_number,
-                chunk_text=ch.original_text,
-                neighbor_context=neighbor,
-            )
-            ctx_text = build_contextualized_text(ctx_json.contextual_summary, ch.original_text)
-            sv = embedder.embed_documents([ch.original_text])[0]
-            cv = embedder.embed_documents([ctx_text])[0]
-            idx_mgr.index_chunk(
-                chunk_id=ch.chunk_id,
-                tenant_id=tenant_id,
-                document_id=d["doc_id"],
-                original_text=ch.original_text,
-                contextualized_text=ctx_text,
-                model_version=embedder.model_name,
-                standard_vector=sv,
-                contextual_vector=cv,
-            )
-            chunk_meta[ch.chunk_id] = {
-                "document_id": d["doc_id"],
-                "title": d["title"],
-                "section": ch.section_heading,
-                "page_number": ch.page_number,
-                "original_text": ch.original_text,
-                "generated_context": ctx_json.contextual_summary,
-                "contextualized_text": ctx_text,
-            }
-
-    pq = process_query(payload.query)
-    trad = await run_hybrid_retrieval(
-        processed_query=pq,
-        tenant_id=tenant_id,
-        authorized_doc_ids=authorized_docs,
-        index_manager=idx_mgr,
-        embedding_provider=embedder,
-        top_k=min(payload.top_k, 5),
-        mode="hybrid",
-    )
-    ctx = await run_hybrid_retrieval(
-        processed_query=pq,
-        tenant_id=tenant_id,
-        authorized_doc_ids=authorized_docs,
-        index_manager=idx_mgr,
-        embedding_provider=embedder,
-        top_k=min(payload.top_k, 8),
-        mode="contextual_hybrid",
-    )
-    rr_inputs = [
-        RerankInput(candidate=c, text=chunk_meta[c.chunk_id]["contextualized_text"], title=chunk_meta[c.chunk_id]["title"], section=chunk_meta[c.chunk_id]["section"])
-        for c in ctx.candidates
-    ]
-    ctx_ranked, rr_ms, _ = await rerank_candidates(query=payload.query, inputs=rr_inputs, top_k=min(payload.top_k, 5), reranker=reranker, enable_mmr=True)
-
-    def _serialize(cands: list) -> list[dict[str, Any]]:
-        return [
-            {
-                "chunk_id": c.chunk_id,
-                **{k: v for k, v in chunk_meta[c.chunk_id].items() if k != "contextualized_text"},
-                "dense_rank": c.dense_rank,
-                "dense_score": c.dense_score,
-                "bm25_rank": c.bm25_rank,
-                "bm25_score": c.bm25_score,
-                "rrf_score": c.rrf_score,
-                "rerank_score": c.rerank_score,
-                "final_rank": c.final_rank,
-                "matched_terms": c.matched_terms,
-            }
-            for c in cands
-        ]
-
-    return {
-        "synthetic": True,
-        "query": payload.query,
-        "intent": pq.intent.value,
-        "providers": {
-            "embedding": embedder.model_name,
-            "contextualizer": contextualizer.model_name,
-            "reranker": reranker.model_name,
-        },
-        "traditional": {"mode": "hybrid", "stage_latencies_ms": trad.stage_latencies_ms, "results": _serialize(trad.candidates)},
-        "contextual": {"mode": "contextual_hybrid+rerank", "stage_latencies_ms": {**ctx.stage_latencies_ms, "rerank_ms": rr_ms}, "results": _serialize(ctx_ranked)},
-    }
+    return await get_demo_service().compare(payload.query, top_k=payload.top_k)
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +349,7 @@ async def login(payload: LoginRequest, response: Response, db: AsyncSession = De
 @api_router.post("/auth/logout", tags=["Auth"])
 async def logout(response: Response) -> dict[str, bool]:
     response.delete_cookie(key="access_token", path="/")
+    response.delete_cookie(key="csrf_token", path="/")
     return {"logged_out": True}
 
 
@@ -1059,10 +936,28 @@ async def _prepare_conversation(
                 select(Message).where(Message.conversation_id == conv.id).order_by(desc(Message.created_at)).limit(8)
             )
         ).scalars().all()
-        for m in reversed(prev_msgs):
-            history_turns.append({"role": m.role, "content": m.content})
+        ordered_msgs = list(reversed(prev_msgs))
+        asst_ids = [m.id for m in ordered_msgs if m.role == "assistant"]
+        cits_by_msg: dict[str, list[Citation]] = {}
+        if asst_ids:
+            all_cits = (await db.execute(select(Citation).where(Citation.message_id.in_(asst_ids)))).scalars().all()
+            for c in all_cits:
+                cits_by_msg.setdefault(c.message_id, []).append(c)
+        # Re-authorize every historical assistant turn BEFORE adding to LLM prompt context
+        auth_doc_ids = set(await resolve_authorized_document_ids(db, user, ready_only=True))
+        for m in ordered_msgs:
             if m.role == "user":
+                history_turns.append({"role": "user", "content": m.content})
                 history_user_texts.append(m.content)
+            elif m.role == "assistant":
+                msg_cits = cits_by_msg.get(m.id, [])
+                # Fail closed: exclude uncited assistant answers whose provenance cannot be reauthorized,
+                # and exclude any answer referencing revoked/deleted documents!
+                if not msg_cits:
+                    continue
+                if any(c.document_id not in auth_doc_ids for c in msg_cits):
+                    continue
+                history_turns.append({"role": "assistant", "content": m.content})
     else:
         conv = Conversation(
             tenant_id=user.tenant_id,
@@ -1234,7 +1129,8 @@ async def grounded_query_stream(
             yield _sse_event("final", {"payload": result.model_dump()})
         except Exception as exc:
             await db.rollback()
-            yield _sse_event("error", {"error": str(exc)})
+            _routes_logger.exception("SSE query stream failed: %s", exc)
+            yield _sse_event("error", {"error": "An internal error occurred while processing your request."})
 
     return StreamingResponse(
         event_generator(),

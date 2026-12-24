@@ -59,6 +59,35 @@ services:
     networks:
       - internal
 
+  worker:
+    profiles: ["production"]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.backend
+    command: ["python", "-m", "app.workers.runner"]
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-ctx_app}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-contextual_retrieval}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_BACKEND: redis
+      STORAGE_BACKEND: s3
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY in .env}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY in .env}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      COOKIE_SECURE: "true"
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://app.example.com}
+      ENABLE_DEMO_SEED: "false"
+      ENABLE_PUBLIC_REGISTRATION: "false"
+      DEFAULT_DOCUMENT_VISIBILITY: "private"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+
   # ---------------------------------------------------------------------------
   # Application Services (default local SQLite profile, or override for prod)
   # ---------------------------------------------------------------------------

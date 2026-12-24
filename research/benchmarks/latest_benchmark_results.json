@@ -1,9 +1,9 @@
 {
   "top_k": 5,
-  "git_commit": "f3b61c0",
+  "git_commit": "a87e836",
   "corpus_doc_count": 10,
   "total_chunks_indexed": 28,
-  "index_build_time_ms": 55.01,
+  "index_build_time_ms": 61.1,
   "eval_query_count": 18,
   "answerable_query_count": 15,
   "unanswerable_query_count": 3,
@@ -33,9 +33,9 @@
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
       "citation_accuracy": null,
-      "latency_p50_ms": 1.028,
-      "latency_p95_ms": 2.318,
-      "latency_p99_ms": 6.085
+      "latency_p50_ms": 1.286,
+      "latency_p95_ms": 3.093,
+      "latency_p99_ms": 5.981
     },
     {
       "code": "B",
@@ -55,9 +55,9 @@
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
       "citation_accuracy": null,
-      "latency_p50_ms": 0.317,
-      "latency_p95_ms": 0.456,
-      "latency_p99_ms": 0.474
+      "latency_p50_ms": 0.452,
+      "latency_p95_ms": 0.796,
+      "latency_p99_ms": 1.03
     },
     {
       "code": "C",
@@ -77,12 +77,34 @@
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
       "citation_accuracy": null,
-      "latency_p50_ms": 1.397,
-      "latency_p95_ms": 2.459,
-      "latency_p99_ms": 2.594
+      "latency_p50_ms": 1.764,
+      "latency_p95_ms": 3.069,
+      "latency_p99_ms": 3.163
     },
     {
       "code": "D",
+      "label": "Traditional Hybrid + Rerank",
+      "mode": "hybrid",
+      "use_reranker": true,
+      "precision_at_k": 0.24,
+      "recall_at_k": 1.0,
+      "hit_rate_at_k": 1.0,
+      "mrr": 1.0,
+      "mrr_ci95": [
+        1.0,
+        1.0
+      ],
+      "ndcg_at_k": 1.0,
+      "map": 1.0,
+      "retrieval_failure_rate": 0.0,
+      "abstention_accuracy": 1.0,
+      "citation_accuracy": null,
+      "latency_p50_ms": 2.909,
+      "latency_p95_ms": 3.978,
+      "latency_p99_ms": 4.024
+    },
+    {
+      "code": "E",
       "label": "Contextual Embeddings",
       "mode": "contextual_dense",
       "use_reranker": false,
@@ -99,12 +121,12 @@
       "retrieval_failure_rate": 0.0667,
       "abstention_accuracy": 1.0,
       "citation_accuracy": null,
-      "latency_p50_ms": 0.924,
-      "latency_p95_ms": 1.372,
-      "latency_p99_ms": 1.449
+      "latency_p50_ms": 1.31,
+      "latency_p95_ms": 2.092,
+      "latency_p99_ms": 2.575
     },
     {
-      "code": "E",
+      "code": "F",
       "label": "Contextual BM25",
       "mode": "contextual_bm25",
       "use_reranker": false,
@@ -121,12 +143,12 @@
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
       "citation_accuracy": null,
-      "latency_p50_ms": 0.378,
-      "latency_p95_ms": 0.561,
-      "latency_p99_ms": 0.613
+      "latency_p50_ms": 0.458,
+      "latency_p95_ms": 0.764,
+      "latency_p99_ms": 1.015
     },
     {
-      "code": "F",
+      "code": "G",
       "label": "Contextual Hybrid (RRF)",
       "mode": "contextual_hybrid",
       "use_reranker": false,
@@ -143,12 +165,12 @@
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
       "citation_accuracy": null,
-      "latency_p50_ms": 1.343,
-      "latency_p95_ms": 1.849,
-      "latency_p99_ms": 1.851
+      "latency_p50_ms": 1.633,
+      "latency_p95_ms": 2.344,
+      "latency_p99_ms": 2.442
     },
     {
-      "code": "G",
+      "code": "H",
       "label": "Contextual Hybrid + Rerank",
       "mode": "contextual_hybrid",
       "use_reranker": true,
@@ -165,14 +187,14 @@
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
       "citation_accuracy": 1.0,
-      "latency_p50_ms": 3.773,
-      "latency_p95_ms": 4.676,
-      "latency_p99_ms": 5.287
+      "latency_p50_ms": 4.122,
+      "latency_p95_ms": 5.526,
+      "latency_p99_ms": 6.186
     }
   ],
   "failure_cases": [
     {
-      "experiment": "D",
+      "experiment": "E",
       "query_id": "q13",
       "query": "What is SEAL-902 referenced for across the plant records?",
       "category": "multi_doc",
@@ -187,7 +209,7 @@
       ]
     }
   ],
-  "timestamp_utc": "2026-12-24T20:35:46.125107+00:00",
+  "timestamp_utc": "2026-12-24T20:52:55.114042+00:00",
   "dataset_name": "contextual-retrieval-reference-benchmark",
   "dataset_version": "1.0.0"
 }

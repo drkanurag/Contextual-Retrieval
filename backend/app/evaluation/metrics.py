@@ -121,10 +121,11 @@ DEFAULT_EXPERIMENTS: list[ExperimentConfig] = [
     ExperimentConfig("A", "Traditional Dense RAG", "dense", use_reranker=False),
     ExperimentConfig("B", "Standard BM25", "bm25", use_reranker=False),
     ExperimentConfig("C", "Traditional Hybrid (RRF)", "hybrid", use_reranker=False),
-    ExperimentConfig("D", "Contextual Embeddings", "contextual_dense", use_reranker=False),
-    ExperimentConfig("E", "Contextual BM25", "contextual_bm25", use_reranker=False),
-    ExperimentConfig("F", "Contextual Hybrid (RRF)", "contextual_hybrid", use_reranker=False),
-    ExperimentConfig("G", "Contextual Hybrid + Rerank", "contextual_hybrid", use_reranker=True),
+    ExperimentConfig("D", "Traditional Hybrid + Rerank", "hybrid", use_reranker=True),
+    ExperimentConfig("E", "Contextual Embeddings", "contextual_dense", use_reranker=False),
+    ExperimentConfig("F", "Contextual BM25", "contextual_bm25", use_reranker=False),
+    ExperimentConfig("G", "Contextual Hybrid (RRF)", "contextual_hybrid", use_reranker=False),
+    ExperimentConfig("H", "Contextual Hybrid + Rerank", "contextual_hybrid", use_reranker=True),
 ]
 
 
