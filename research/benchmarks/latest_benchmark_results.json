@@ -1,9 +1,10 @@
 {
   "top_k": 5,
-  "git_commit": "ffa8cd7",
+  "git_commit": "23081a4",
+  "git_dirty": false,
   "corpus_doc_count": 10,
   "total_chunks_indexed": 28,
-  "index_build_time_ms": 98.31,
+  "index_build_time_ms": 313.84,
   "eval_query_count": 18,
   "answerable_query_count": 15,
   "unanswerable_query_count": 3,
@@ -32,10 +33,11 @@
       "map": 0.9056,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 2.508,
-      "latency_p95_ms": 3.534,
-      "latency_p99_ms": 6.903
+      "latency_p50_ms": 4.599,
+      "latency_p95_ms": 12.47,
+      "latency_p99_ms": 18.836
     },
     {
       "code": "B",
@@ -54,10 +56,11 @@
       "map": 1.0,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 0.785,
-      "latency_p95_ms": 1.118,
-      "latency_p99_ms": 1.265
+      "latency_p50_ms": 1.431,
+      "latency_p95_ms": 1.877,
+      "latency_p99_ms": 1.977
     },
     {
       "code": "C",
@@ -76,10 +79,11 @@
       "map": 0.9667,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 2.391,
-      "latency_p95_ms": 2.939,
-      "latency_p99_ms": 3.139
+      "latency_p50_ms": 5.559,
+      "latency_p95_ms": 11.652,
+      "latency_p99_ms": 23.218
     },
     {
       "code": "D",
@@ -98,10 +102,11 @@
       "map": 1.0,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 4.457,
-      "latency_p95_ms": 5.32,
-      "latency_p99_ms": 5.552
+      "latency_p50_ms": 9.742,
+      "latency_p95_ms": 11.606,
+      "latency_p99_ms": 11.993
     },
     {
       "code": "E",
@@ -120,10 +125,11 @@
       "map": 0.8889,
       "retrieval_failure_rate": 0.0667,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 1.942,
-      "latency_p95_ms": 2.465,
-      "latency_p99_ms": 2.537
+      "latency_p50_ms": 4.129,
+      "latency_p95_ms": 5.406,
+      "latency_p99_ms": 5.972
     },
     {
       "code": "F",
@@ -142,10 +148,11 @@
       "map": 1.0,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 0.704,
-      "latency_p95_ms": 0.998,
-      "latency_p99_ms": 1.042
+      "latency_p50_ms": 1.778,
+      "latency_p95_ms": 2.316,
+      "latency_p99_ms": 2.486
     },
     {
       "code": "G",
@@ -164,10 +171,11 @@
       "map": 0.9889,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
+      "citation_validation_acceptance_rate": null,
       "citation_accuracy": null,
-      "latency_p50_ms": 2.213,
-      "latency_p95_ms": 2.646,
-      "latency_p99_ms": 2.659
+      "latency_p50_ms": 5.154,
+      "latency_p95_ms": 8.497,
+      "latency_p99_ms": 9.916
     },
     {
       "code": "H",
@@ -186,10 +194,11 @@
       "map": 1.0,
       "retrieval_failure_rate": 0.0,
       "abstention_accuracy": 1.0,
-      "citation_accuracy": 0.913,
-      "latency_p50_ms": 5.919,
-      "latency_p95_ms": 7.155,
-      "latency_p99_ms": 7.187
+      "citation_validation_acceptance_rate": 0.9565,
+      "citation_accuracy": 0.9565,
+      "latency_p50_ms": 13.114,
+      "latency_p95_ms": 14.221,
+      "latency_p99_ms": 14.271
     }
   ],
   "failure_cases": [
@@ -209,7 +218,8 @@
       ]
     }
   ],
-  "timestamp_utc": "2026-12-25T13:22:28.758975+00:00",
+  "timestamp_utc": "2026-12-25T17:00:56.610107+00:00",
   "dataset_name": "contextual-retrieval-reference-benchmark",
-  "dataset_version": "1.0.0"
+  "dataset_version": "1.0.0",
+  "dataset_sha256": "121b15161eba56a8ff4ab1df50100e1e7ab45bb7d7450f92541667d3a303fc35"
 }
