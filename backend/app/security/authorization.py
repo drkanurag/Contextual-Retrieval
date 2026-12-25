@@ -15,8 +15,10 @@ from app.models.entities import (
     Citation,
     Conversation,
     Document,
+    DocumentChunk,
     DocumentPermission,
     DocumentStatus,
+    DocumentVersion,
     IngestionJob,
     Message,
     RetrievalRun,
@@ -238,23 +240,73 @@ async def resolve_authorized_document_ids(
     return authorized
 
 
+async def resolve_active_chunk_revisions(
+    db: AsyncSession,
+    tenant_id: str,
+    citations: list[Citation],
+) -> set[tuple[str, int, str]]:
+    """Return `(document_id, document_version, chunk_id)` tuples still active on READY revisions."""
+    chunk_ids = list({c.chunk_id for c in citations if c.chunk_id})
+    if not chunk_ids:
+        return set()
+    rows = (
+        await db.execute(
+            select(
+                DocumentChunk.document_id,
+                DocumentChunk.document_version,
+                DocumentChunk.chunk_id,
+            )
+            .join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                DocumentChunk.tenant_id == tenant_id,
+                DocumentChunk.chunk_id.in_(chunk_ids),
+                Document.is_deleted.is_(False),
+                Document.status == DocumentStatus.READY.value,
+                DocumentVersion.is_active.is_(True),
+                DocumentVersion.version_number == Document.active_version,
+            )
+        )
+    ).all()
+    return {(str(r[0]), int(r[1]), str(r[2])) for r in rows}
+
+
 async def filter_and_redact_historical_message(
     *,
     authorized_doc_ids: set[str],
     content: str,
     citations: list[Citation],
     role: str,
+    active_revisions: set[tuple[str, int, str]] | None = None,
+    evidence_status: str | None = None,
 ) -> tuple[str, list[dict], bool]:
-    """Reauthorize historical citations and redact answer content if any source is revoked/deleted."""
-    if role != "assistant" or not citations:
+    """Reauthorize historical citations by document AND revision, redacting revoked/superseded/uncited answers."""
+    if role != "assistant":
         return content, [], False
 
-    revoked = [c for c in citations if c.document_id not in authorized_doc_ids]
-    if revoked:
-        # Fail closed: do NOT leave restricted source facts inside historical answer text!
+    if not citations:
+        # Only retain explicit abstentions with no source claims; redact uncited provenance-less answers.
+        if evidence_status == "INSUFFICIENT_EVIDENCE":
+            return content, [], False
         redacted_text = (
-            "[Content redacted: one or more source documents referenced in this historical answer "
-            "have been deleted or are no longer within your current authorization scope.]"
+            "[Content redacted: historical assistant message lacks verifiable source provenance.]"
+        )
+        return redacted_text, [], True
+
+    revoked = [
+        c
+        for c in citations
+        if c.document_id not in authorized_doc_ids
+        or (
+            active_revisions is not None
+            and (c.document_id, int(c.document_version), c.chunk_id) not in active_revisions
+        )
+    ]
+    if revoked:
+        # Fail closed: do NOT leave restricted or superseded source facts inside historical answer text!
+        redacted_text = (
+            "[Content redacted: one or more source document revisions referenced in this historical answer "
+            "have been deleted, replaced, or are no longer within your current authorization scope.]"
         )
         return redacted_text, [], True
 

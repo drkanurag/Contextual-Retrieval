@@ -23,6 +23,7 @@ from app.core.cache import CacheBackend, get_cache
 from app.core.exceptions import ExternalProviderError
 from app.core.hashing import sha256_text
 from app.core.logging import get_logger
+from app.core.resilience import get_circuit_breaker
 from app.monitoring.metrics import PROVIDER_FALLBACKS_TOTAL
 
 logger = get_logger(__name__)
@@ -230,10 +231,17 @@ class OpenAICompatibleContextualizer:
                 {"role": "user", "content": user_msg},
             ],
         }
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"ctx:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         raw_content = data["choices"][0]["message"]["content"]
         parsed = ContextualJSON.model_validate(json.loads(raw_content))
         usage = data.get("usage") or {}
@@ -285,10 +293,17 @@ class AnthropicContextualizer:
             "system": CONTEXTUALIZATION_SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": user_msg}],
         }
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"ctx:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         text_out = data["content"][0]["text"]
         parsed = ContextualJSON.model_validate(json.loads(text_out))
         usage = data.get("usage") or {}
@@ -326,13 +341,20 @@ class OllamaContextualizer:
             f"NEIGHBORS:\n{neighbor_context[:1200]}\n\n"
             f"CHUNK:\n{chunk_text}\n"
         )
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/api/generate",
-                json={"model": self.model_name, "prompt": prompt, "format": "json", "stream": False},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"ctx:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/api/generate",
+                    json={"model": self.model_name, "prompt": prompt, "format": "json", "stream": False},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         parsed = ContextualJSON.model_validate(json.loads(data["response"]))
         return (
             parsed,

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import random
+import re
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -41,6 +43,18 @@ from app.storage.object_store import get_object_storage
 from app.workers.leases import JobClaim, LostLease, claim_next_queued_job, fence, heartbeat
 
 logger = get_logger(__name__)
+
+
+_SECRET_REDACT_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9_\-]{8,}|https?://[^/\s:@]+:[^/\s@]+@)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_ingestion_error(exc: Exception, *, max_len: int = 400) -> str:
+    msg = _SECRET_REDACT_RE.sub("[redacted]", str(exc))
+    msg = re.sub(r"\s+", " ", msg).strip()
+    return f"{type(exc).__name__}: {msg}"[:max_len] if msg else type(exc).__name__
 
 
 async def _update_stage(
@@ -466,21 +480,25 @@ async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | Non
                         return
                     ejob = (await err_db.execute(select(IngestionJob).where(IngestionJob.id == job_id))).scalar_one_or_none()
                     if ejob:
-                        ejob.status = DocumentStatus.FAILED.value if ejob.attempts < ejob.max_attempts else DocumentStatus.DEAD_LETTER.value
-                        ejob.available_at = datetime.now(UTC) + timedelta(seconds=min(300, 5 * 2 ** ejob.attempts))
-                        ejob.error_message = str(exc)[:1000]
+                        safe_err = _sanitize_ingestion_error(exc)
+                        new_status = DocumentStatus.FAILED.value if ejob.attempts < ejob.max_attempts else DocumentStatus.DEAD_LETTER.value
+                        ejob.status = new_status
+                        ejob.available_at = datetime.now(UTC) + timedelta(
+                            seconds=min(300.0, 5.0 * (2 ** ejob.attempts)) + random.uniform(0.0, 3.0)
+                        )
+                        ejob.error_message = safe_err
                         ejob.lease_expires_at = None
                         ejob.completed_at = datetime.now(UTC)
                         ever = (
                             await err_db.execute(select(DocumentVersion).where(DocumentVersion.id == ejob.document_version_id))
                         ).scalar_one_or_none()
                         if ever:
-                            ever.status = DocumentStatus.FAILED.value
+                            ever.status = new_status
                             ever.is_active = False
                         edoc = (await err_db.execute(select(Document).where(Document.id == ejob.document_id))).scalar_one_or_none()
                         if edoc and edoc.active_version == 0:
-                            edoc.status = DocumentStatus.FAILED.value
-                            edoc.error_message = str(exc)[:500]
+                            edoc.status = new_status
+                            edoc.error_message = safe_err
                         err_db.add(
                             IngestionFailure(
                                 job_id=ejob.id,
@@ -488,7 +506,7 @@ async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | Non
                                 document_id=ejob.document_id,
                                 stage=current_stage,
                                 error_type=type(exc).__name__,
-                                error_detail=str(exc)[:2000],
+                                error_detail=safe_err,
                                 retryable=ejob.attempts < ejob.max_attempts,
                                 quarantined=ejob.attempts >= ejob.max_attempts,
                             )

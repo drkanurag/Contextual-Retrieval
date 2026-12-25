@@ -407,3 +407,60 @@ def test_pgvector_expression_validation():
         resolve_pgvector_expression(13)
     with pytest.raises(ValueError):
         resolve_pgvector_expression(384, column="drop table embeddings; --")
+
+
+async def test_historical_revision_redaction_and_error_sanitization():
+    from app.models.entities import Citation
+    from app.security.authorization import filter_and_redact_historical_message
+    from app.workers.ingestion_worker import _sanitize_ingestion_error
+
+    # Superseded version (v1 cited, only v2 active) MUST redact
+    old_cit = Citation(
+        message_id="m1",
+        tenant_id="t1",
+        source_id="S1",
+        chunk_id="c1_v1",
+        document_id="doc1",
+        document_version=1,
+        title="Policy",
+        page_number=1,
+        section="S",
+        original_excerpt="Old secret rule",
+        source_location="p1",
+        verified=True,
+    )
+    txt, cits, redacted = await filter_and_redact_historical_message(
+        authorized_doc_ids={"doc1"},
+        content="Old secret rule applies.",
+        citations=[old_cit],
+        role="assistant",
+        active_revisions={("doc1", 2, "c1_v2")},
+        evidence_status="SUPPORTED",
+    )
+    assert redacted is True and cits == [] and "Old secret rule" not in txt
+
+    # Uncited SUPPORTED assistant message MUST redact; INSUFFICIENT_EVIDENCE abstention stays visible
+    u_txt, _, u_red = await filter_and_redact_historical_message(
+        authorized_doc_ids={"doc1"},
+        content="Unverified leak",
+        citations=[],
+        role="assistant",
+        evidence_status="SUPPORTED",
+    )
+    assert u_red is True and "Unverified leak" not in u_txt
+    a_txt, _, a_red = await filter_and_redact_historical_message(
+        authorized_doc_ids={"doc1"},
+        content="Insufficient evidence.",
+        citations=[],
+        role="assistant",
+        evidence_status="INSUFFICIENT_EVIDENCE",
+    )
+    assert a_red is False and a_txt == "Insufficient evidence."
+
+    # Worker error sanitizer strips bearer tokens, sk- keys, and URL credentials
+    sanitized = _sanitize_ingestion_error(
+        RuntimeError("Failed calling https://user:pass@api.internal/v1 with Bearer secret.tok sk-1234567890")
+    )
+    assert "pass@" not in sanitized
+    assert "secret.tok" not in sanitized
+    assert "sk-1234567890" not in sanitized

@@ -1,4 +1,4 @@
-"""Reproducible Contextual Retrieval Ablation Benchmark Runner (Experiments A-G).
+"""Reproducible Contextual Retrieval Ablation Benchmark Runner (Experiments A-H).
 
 Usage:
     python scripts/run_benchmarks.py
@@ -69,7 +69,7 @@ async def main() -> None:
     last = report["experiments"][-1]
     lines.extend([
         "",
-        "## Grounding & Abstention Checks (Final Pipeline G)",
+        "## Grounding & Abstention Checks (Final Pipeline H)",
         f"- **Citation Validation Accuracy:** {last['citation_accuracy']}",
         f"- **Unanswerable Query Abstention Accuracy:** {last['abstention_accuracy']}",
         f"- **Recorded Retrieval Failure Cases:** {len(report['failure_cases'])}",

@@ -14,6 +14,7 @@ import httpx
 from app.config.settings import Settings, get_settings
 from app.core.exceptions import ExternalProviderError
 from app.core.logging import get_logger
+from app.core.resilience import get_circuit_breaker
 from app.indexing.bm25 import tokenize_bm25
 from app.monitoring.metrics import PROVIDER_FALLBACKS_TOTAL
 from app.retrieval.hybrid import FusedCandidate
@@ -136,10 +137,17 @@ class CohereRerankerAdapter:
             "documents": [inp.text for inp in inputs],
             "top_n": len(inputs),
         }
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post("https://api.cohere.com/v2/rerank", headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"rr:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post("https://api.cohere.com/v2/rerank", headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         scores = [0.0] * len(inputs)
         for item in data.get("results", []):
             scores[int(item["index"])] = float(item["relevance_score"])
@@ -165,10 +173,17 @@ class VoyageRerankerAdapter:
             "documents": [inp.text for inp in inputs],
             "top_k": len(inputs),
         }
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post("https://api.voyageai.com/v1/rerank", headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"rr:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post("https://api.voyageai.com/v1/rerank", headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         scores = [0.0] * len(inputs)
         for item in data.get("data", []):
             scores[int(item["index"])] = float(item["relevance_score"])

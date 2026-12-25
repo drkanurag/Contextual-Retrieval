@@ -40,6 +40,58 @@ jobs:
         working-directory: .
         run: python scripts/run_benchmarks.py
 
+  postgres-pgvector:
+    name: PostgreSQL pgvector Migrations & Schema Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: contextual_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d contextual_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,parsers,postgres,storage_cache]"
+      - name: Enable pgvector extension and bootstrap queue dispatch roles
+        env:
+          PGPASSWORD: ci_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d contextual_ci -v ON_ERROR_STOP=1 -c "
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE ROLE ctx_dispatch NOLOGIN NOBYPASSRLS NOSUPERUSER;
+            CREATE ROLE ctx_app LOGIN PASSWORD 'app_ci_pass' NOBYPASSRLS NOSUPERUSER;
+            CREATE ROLE ctx_worker LOGIN PASSWORD 'worker_ci_pass' NOBYPASSRLS NOSUPERUSER;
+          "
+      - name: Run Alembic migrations against live PostgreSQL
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:ci_password@127.0.0.1:5432/contextual_ci
+        run: alembic upgrade head
+      - name: Verify pgvector HNSW partial indexes and FORCE RLS
+        env:
+          PGPASSWORD: ci_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d contextual_ci -v ON_ERROR_STOP=1 -c "
+            SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'embeddings' AND indexname LIKE 'ix_embeddings_hnsw_%';
+            SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname IN ('auth_sessions', 'lexical_chunks', 'lexical_terms', 'documents', 'embeddings');
+          "
+
   frontend:
     name: Frontend Clean Install, Audit, Typecheck, Tests & Build
     runs-on: ubuntu-latest
@@ -67,3 +119,54 @@ jobs:
         env:
           BACKEND_INTERNAL_URL: http://127.0.0.1:8000
         run: npm run build
+
+  e2e:
+    name: Playwright E2E & Accessibility Tests
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install backend
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[parsers]"
+      - name: Install frontend & Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Start backend & run E2E + axe suite
+        env:
+          APP_ENV: development
+          ENABLE_DEMO_SEED: "true"
+          ENABLE_INVESTOR_DEMO: "true"
+          SECRET_KEY: ci-e2e-ephemeral-secret-key-at-least-32-chars
+          DATABASE_URL: sqlite+aiosqlite:///./backend/data/e2e.db
+          BACKEND_INTERNAL_URL: http://127.0.0.1:8000
+        run: |
+          mkdir -p backend/data
+          (cd backend && uvicorn app.main:app --host 127.0.0.1 --port 8000) &
+          BACK_PID=$!
+          trap "kill $BACK_PID || true" EXIT
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health/live && break; sleep 1; done
+          (cd frontend && npm run build && npx next start -H 127.0.0.1 -p 3000) &
+          FRONT_PID=$!
+          trap "kill $BACK_PID $FRONT_PID || true" EXIT
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000 && break; sleep 1; done
+          cd frontend && PLAYWRIGHT_BASE_URL=http://127.0.0.1:3000 npm run test:e2e
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/playwright-report/
+          retention-days: 7

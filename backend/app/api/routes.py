@@ -114,6 +114,7 @@ from app.security.authorization import (
     can_write_document,
     can_write_documents,
     filter_and_redact_historical_message,
+    resolve_active_chunk_revisions,
     resolve_authorized_document_ids,
 )
 from app.security.guards import validate_upload_file
@@ -1070,8 +1071,10 @@ async def _prepare_conversation(
             all_cits = (await db.execute(select(Citation).where(Citation.message_id.in_(asst_ids)))).scalars().all()
             for c in all_cits:
                 cits_by_msg.setdefault(c.message_id, []).append(c)
-        # Re-authorize every historical assistant turn BEFORE adding to LLM prompt context
+        # Re-authorize every historical assistant turn & exact revision BEFORE adding to LLM prompt context
         auth_doc_ids = set(await resolve_authorized_document_ids(db, user, ready_only=True))
+        all_hist_cits = [c for lst in cits_by_msg.values() for c in lst]
+        active_revs = await resolve_active_chunk_revisions(db, user.tenant_id, all_hist_cits)
         for m in ordered_msgs:
             if m.role == "user":
                 history_turns.append({"role": "user", "content": m.content})
@@ -1079,10 +1082,14 @@ async def _prepare_conversation(
             elif m.role == "assistant":
                 msg_cits = cits_by_msg.get(m.id, [])
                 # Fail closed: exclude uncited assistant answers whose provenance cannot be reauthorized,
-                # and exclude any answer referencing revoked/deleted documents!
+                # and exclude any answer referencing revoked, deleted, or superseded document revisions!
                 if not msg_cits:
                     continue
-                if any(c.document_id not in auth_doc_ids for c in msg_cits):
+                if any(
+                    c.document_id not in auth_doc_ids
+                    or (c.document_id, int(c.document_version), c.chunk_id) not in active_revs
+                    for c in msg_cits
+                ):
                     continue
                 history_turns.append({"role": "assistant", "content": m.content})
     else:
@@ -1328,8 +1335,10 @@ async def get_conversation(
         for c in all_cits:
             cits_by_msg.setdefault(c.message_id, []).append(c)
 
-    # Re-authorize every historical citation against CURRENT permissions & active documents
+    # Re-authorize every historical citation against CURRENT permissions & active document revisions
     auth_doc_ids = set(await resolve_authorized_document_ids(db, user, ready_only=True))
+    all_conv_cits = [c for lst in cits_by_msg.values() for c in lst]
+    active_revs = await resolve_active_chunk_revisions(db, user.tenant_id, all_conv_cits)
 
     msg_list = []
     for m in msgs:
@@ -1338,6 +1347,8 @@ async def get_conversation(
             content=m.content,
             citations=cits_by_msg.get(m.id, []),
             role=m.role,
+            active_revisions=active_revs,
+            evidence_status=m.evidence_status,
         )
         msg_list.append(
             {
