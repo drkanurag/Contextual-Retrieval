@@ -196,7 +196,7 @@ flowchart LR
 - `citations/`: Strict verification of every citation against authorized retrieval outputs.
 - `knowledge_graph/`: Tenant-isolated entity/relation extractor, adjacency list, BFS/DFS multi-hop traversal, optional Neo4j adapter.
 - `structured_retrieval/`: Allowlisted read-only SQL analytics engine for industrial alarms, assets, and maintenance KPIs.
-- `evaluation/`: Dataset loader, retrieval/generation/system metrics, bootstrap CIs, ablation runner (A–G), report exporter.
+- `evaluation/`: Dataset loader, retrieval/generation/system metrics, bootstrap CIs, ablation runner (A–H), report exporter.
 - `workers/`: Async ingestion state-machine runner, retry/backoff, DLQ recording, cancellation, atomic activation.
 - `monitoring/`: Prometheus counters/histograms/gauges, readiness checks, model/prompt/index registry helpers.
 - `api/`: Versioned FastAPI routers under `/api/v1` plus `/health/live`, `/health/ready`, `/metrics`.

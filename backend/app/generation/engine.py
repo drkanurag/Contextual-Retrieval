@@ -14,6 +14,7 @@ from app.citations.validator import AssembledSource, VerifiedCitation, validate_
 from app.config.settings import Settings, get_settings
 from app.core.exceptions import ExternalProviderError
 from app.core.logging import get_logger
+from app.core.resilience import get_circuit_breaker
 from app.indexing.bm25 import tokenize_bm25
 from app.models.entities import EvidenceStatus
 from app.monitoring.metrics import PROVIDER_FALLBACKS_TOTAL
@@ -40,7 +41,8 @@ Requirements:
 
 Return JSON with keys:
 - answer
-- citations (list of {source_id, original_excerpt})
+- citations (list of {source_id, document_id, document_version, original_excerpt, claim})
+  where "original_excerpt" is an exact verbatim substring of the source passage and "claim" is the specific factual sentence it supports
 - evidence_status (SUPPORTED | PARTIALLY_SUPPORTED | CONFLICTING_EVIDENCE | INSUFFICIENT_EVIDENCE)
 - conflicting_evidence (list of strings)
 - limitations (list of strings)"""
@@ -344,10 +346,17 @@ class OpenAICompatibleLLM:
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
-        async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
-            resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"llm:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
+                resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         parsed = json.loads(data["choices"][0]["message"]["content"])
         usage = data.get("usage") or {}
         return parsed, {
@@ -405,10 +414,17 @@ class AnthropicLLM:
             "system": GENERATION_SYSTEM_PROMPT,
             "messages": messages,
         }
-        async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
-            resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        breaker = get_circuit_breaker(f"llm:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
+                resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         parsed = json.loads(data["content"][0]["text"])
         usage = data.get("usage") or {}
         return parsed, {

@@ -260,3 +260,29 @@ async def test_health_ready_sanitizes_errors_and_admin_cache_clear_is_audited(te
     assert overview.status_code == 200
     actions = [entry["action"] for entry in overview.json()["audit_logs"]]
     assert "admin.cache.clear" in actions
+
+
+@pytest.mark.security
+async def test_session_revocation_logout_and_logout_all(test_client):
+    client, settings = test_client
+    tok1 = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
+    tok2 = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
+    h1 = {"Authorization": f"Bearer {tok1}"}
+    h2 = {"Authorization": f"Bearer {tok2}"}
+
+    # Both sessions work initially (including /metrics)
+    assert (await client.get("/api/v1/auth/me", headers=h1)).status_code == 200
+    assert (await client.get("/metrics", headers=h1)).status_code == 200
+
+    # Logout session 1 -> tok1 immediately rejected everywhere including /metrics, tok2 stays valid
+    assert (await client.post("/api/v1/auth/logout", headers=h1)).status_code == 200
+    assert (await client.get("/api/v1/auth/me", headers=h1)).status_code == 401
+    assert (await client.get("/metrics", headers=h1)).status_code == 401
+    assert (await client.get("/api/v1/auth/me", headers=h2)).status_code == 200
+
+    # Logout-all via session 2 revokes tok2 immediately
+    res_all = await client.post("/api/v1/auth/logout-all", headers=h2)
+    assert res_all.status_code == 200
+    assert res_all.json()["revoked_sessions"] >= 1
+    assert (await client.get("/api/v1/auth/me", headers=h2)).status_code == 401
+    assert (await client.get("/metrics", headers=h2)).status_code == 401

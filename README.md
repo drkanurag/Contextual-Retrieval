@@ -2,7 +2,7 @@
 
 A modular, security-hardened, evidence-grounded **Contextual Retrieval-Augmented Generation (RAG)** platform engineered with FastAPI, SQLAlchemy 2.0 (async), and Next.js (App Router, TypeScript, Tailwind CSS).
 
-Unlike conventional PDF chatbots that embed isolated chunks, this platform separates **indexing-time contextual enrichment** from **evidence-time original passages**, enforces **pre-retrieval tenant and document authorization**, combines **Contextual Embeddings + Contextual BM25** with **Weighted Reciprocal Rank Fusion (RRF)** and **reranking + MMR**, validates every returned **source citation**, flags **conflicting evidence**, abstains when **evidence is insufficient**, and ships a **reproducible A–G ablation benchmark harness**.
+Unlike conventional PDF chatbots that embed isolated chunks, this platform separates **indexing-time contextual enrichment** from **evidence-time original passages**, enforces **pre-retrieval tenant and document authorization**, combines **Contextual Embeddings + Contextual BM25** with **Weighted Reciprocal Rank Fusion (RRF)** and **reranking + MMR**, validates every returned **source citation**, flags **conflicting evidence**, abstains when **evidence is insufficient**, and ships a **reproducible A–H ablation benchmark harness**.
 
 > **Honest Local Mode:** Out of the box, the platform runs locally with **zero paid API subscriptions** using deterministic local providers (`local_hashed`, `local_extractive`, `local_lexical_semantic_reranker`, `local_grounded`). Neural and cloud adapters (`sentence_transformers`/BGE-M3, Voyage Context, Cohere Rerank, OpenAI-compatible, Ollama) are opt-in via environment variables. Local deterministic providers are designed for reproducible CI, architecture validation, and structural/lexical retrieval—not as semantic equivalents to frontier neural models.
 
@@ -46,7 +46,7 @@ contextual-retrieval/
 │   │   ├── contextualization/   # Prompt-versioned contextual enrichment + grounding check
 │   │   ├── core/                # DB engine, cache, structured JSON logging, hashing
 │   │   ├── embeddings/          # Provider protocols + local/Voyage/BGE/OpenAI adapters
-│   │   ├── evaluation/          # P@K, R@K, Hit@K, MRR, NDCG, MAP, bootstrap CI, A-G runner
+│   │   ├── evaluation/          # P@K, R@K, Hit@K, MRR, NDCG, MAP, bootstrap CI, A-H runner
 │   │   ├── generation/          # Context assembly, conflict check, grounded synthesizer
 │   │   ├── indexing/            # Standard/Contextual BM25 + cosine/dot/L2 vector index
 │   │   ├── knowledge_graph/     # Feature-flagged tenant KG + BFS multi-hop traversal
@@ -75,7 +75,7 @@ contextual-retrieval/
 │   ├── docker/                  # Backend & frontend Dockerfiles
 │   └── monitoring/              # Prometheus config
 ├── scripts/
-│   ├── run_benchmarks.py        # Reproducible A–G ablation script
+│   ├── run_benchmarks.py        # Reproducible A–H ablation script
 │   └── backup_and_restore.py    # SHA-256 verified backup & restore drill utility
 ├── docs/                        # PRD/BRD/SRS/TRD, Architecture, Threat Model, ADRs, Tracker
 ├── .github/workflows/ci.yml     # Lint, tests, benchmark, typecheck, build CI
@@ -133,7 +133,7 @@ npm run typecheck
 npm test
 npm run build
 
-# Reproducible ablation benchmark (A–G)
+# Reproducible ablation benchmark (A–H)
 backend\.venv\Scripts\python.exe scripts\run_benchmarks.py
 
 # Backup & SHA-256-verified restore drill

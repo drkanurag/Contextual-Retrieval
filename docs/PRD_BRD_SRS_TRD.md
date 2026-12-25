@@ -34,7 +34,7 @@ Conventional RAG pipelines split documents into isolated chunks and embed them w
 | :--- | :--- | :--- | :--- |
 | **Research / Domain Analyst** | Standard User (`analyst`) | Ask complex questions across uploaded documents, compare clauses, verify exact quotes, flag conflicting claims | Hallucinated answers, unlinked quotes, missing exact IDs |
 | **Knowledge Manager / Ops Lead** | Editor (`editor`) | Upload/version documents, monitor ingestion stages, manage permissions, review user feedback | Silent parsing failures, stale deleted versions leaking into answers |
-| **ML / Retrieval Engineer** | Researcher (`researcher` / `admin`) | Run A/B ablations (A–G), inspect dense vs BM25 vs RRF vs reranked rankings, tune chunking/weights | Unreproducible notebooks, no held-out evaluation split |
+| **ML / Retrieval Engineer** | Researcher (`researcher` / `admin`) | Run A/B ablations (A–H), inspect dense vs BM25 vs RRF vs reranked rankings, tune chunking/weights | Unreproducible notebooks, no held-out evaluation split |
 | **Platform / Security Admin** | Administrator (`admin`) | Enforce RBAC/tenant isolation, review audit logs, monitor latency/errors/cache hit rates, manage model/prompt registries | Prompt injection, PII leakage, opaque LLM spend |
 
 ### 2.2 Core User Journeys
@@ -43,10 +43,10 @@ Conventional RAG pipelines split documents into isolated chunks and embed them w
 3. **Ask & Follow Up:** Conversational multi-turn Q&A with SSE streaming, inline clickable `[S1]` citations, evidence status badge (`SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONFLICTING_EVIDENCE`, `INSUFFICIENT_EVIDENCE`), stop/regenerate/copy, and feedback controls.
 4. **Compare & Detect Conflicts:** Multi-document reasoning highlighting contradictory claims across versions or sources.
 5. **Structured & Graph Queries:** Query exact counts/timelines via allowlisted read-only SQL (e.g., industrial alarm events) and explore source-grounded entity relationships via the Knowledge Graph explorer.
-6. **Evaluate & Govern:** Run reproducible evaluations comparing configurations A–G on held-out datasets, export JSON/CSV reports, inspect failed queries, manage document versions/permissions/deletions, and audit logs.
+6. **Evaluate & Govern:** Run reproducible evaluations comparing configurations A–H on held-out datasets, export JSON/CSV reports, inspect failed queries, manage document versions/permissions/deletions, and audit logs.
 
 ### 2.3 Product Roadmap
-- **Phase 1 (Current v1.0):** Core modular monolith, RBAC/tenant isolation, multi-format parsing, 12 chunking strategies, deterministic SHA-256 chunk IDs, Contextual Enrichment with grounding check, Contextual BM25 + dense vector index, Weighted RRF, cross-scorer reranking + MMR, grounded generation + citation validator, SSE streaming, full 12-page Next.js UI, evaluation harness (configs A–G), feature-flagged KG & structured SQL/industrial module, Docker Compose + CI + observability.
+- **Phase 1 (Current v1.0):** Core modular monolith, RBAC/tenant isolation, multi-format parsing, 12 chunking strategies, deterministic SHA-256 chunk IDs, Contextual Enrichment with grounding check, Contextual BM25 + dense vector index, Weighted RRF, cross-scorer reranking + MMR, grounded generation + citation validator, SSE streaming, full 12-page Next.js UI, evaluation harness (configs A–H), feature-flagged KG & structured SQL/industrial module, Docker Compose + CI + observability.
 - **Phase 2:** Live PostgreSQL `pgvector` HNSW tuning + OpenSearch distributed BM25 + Redis/arq distributed worker pool + BGE-M3 / Voyage Context / Cohere Rerank benchmark validation on domain corpora + Playwright E2E suite.
 - **Phase 3:** OCR pipeline with Docling/Tesseract for scanned engineering drawings, multimodal table/diagram VLM indexing, automated drift alerts, and Kubernetes Helm charts if workload requires.
 
@@ -65,7 +65,7 @@ Conventional RAG pipelines split documents into isolated chunks and embed them w
 - **FR-08 Query Processing:** Normalization, NER (IDs, dates, acronyms, quantities), 8-way intent classification, safe intent-preserving rewriting/expansion, multi-query decomposition, conversational follow-up reformulation, prompt-injection detection.
 - **FR-09 Hybrid Retrieval & Reranking:** Authorization-scoped parallel dense + BM25 retrieval, Weighted RRF (`k=60` default, configurable), cross-scorer/cross-encoder reranking, MMR diversity, near-duplicate filtering, timeout fallback.
 - **FR-10 Grounded Generation & Citations:** Token-budgeted context assembly favoring original passages, conflict detection, structured response (`answer`, `citations`, `evidence_status`, `conflicting_evidence`, `limitations`), strict citation validator, SSE streaming, conversation persistence, user feedback.
-- **FR-11 Evaluation & Benchmarking:** Dev/held-out datasets, metrics (`Precision@K`, `Recall@K`, `Hit Rate@K`, `MRR`, `NDCG@K`, `MAP`, failure rate, citation accuracy/completeness, faithfulness/groundedness, abstention quality, P50/P95/P99 latency, bootstrap CIs), experiment comparison A–G, report export.
+- **FR-11 Evaluation & Benchmarking:** Dev/held-out datasets, metrics (`Precision@K`, `Recall@K`, `Hit Rate@K`, `MRR`, `NDCG@K`, `MAP`, failure rate, citation accuracy/completeness, faithfulness/groundedness, abstention quality, P50/P95/P99 latency, bootstrap CIs), experiment comparison A–H, report export.
 - **FR-12 Advanced Optional Modules:** Feature-flagged tenant-isolated Knowledge Graph (entity/relation extraction, provenance, BFS/DFS multi-hop) and Read-Only Allowlisted SQL / Industrial Intelligence module (alarms, assets, maintenance logs, exact SQL KPIs).
 
 ### 3.2 Non-Functional Requirements (NFR)
@@ -106,7 +106,7 @@ flowchart LR
         UC3["Hybrid Search & Score Breakdown"]
         UC4["Upload, Version & Reindex Documents"]
         UC5["Manage Permissions & Delete Docs"]
-        UC6["Run Ablation Benchmarks A-G"]
+        UC6["Run Ablation Benchmarks A-H"]
         UC7["Explore KG & Structured SQL"]
         UC8["Monitor Health, Audits & Registries"]
     end

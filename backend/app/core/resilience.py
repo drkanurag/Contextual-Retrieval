@@ -42,8 +42,13 @@ class CircuitBreaker:
     def record_failure(self) -> None:
         with self._lock:
             self._failures += 1
-            if self._failures >= self.failure_threshold:
+            if self._opened_at is not None:
+                # Half-open trial failed: re-open and reset trial counter so recovery can retry.
                 self._opened_at = time.monotonic()
+                self._half_open_trials = 0
+            elif self._failures >= self.failure_threshold:
+                self._opened_at = time.monotonic()
+                self._half_open_trials = 0
 
     @property
     def state(self) -> str:
@@ -53,3 +58,28 @@ class CircuitBreaker:
             if (time.monotonic() - self._opened_at) >= self.recovery_timeout_seconds:
                 return "half_open"
             return "open"
+
+
+_breakers: dict[str, CircuitBreaker] = {}
+_breakers_lock = threading.Lock()
+
+
+def get_circuit_breaker(
+    name: str, *, failure_threshold: int = 5, recovery_timeout_seconds: float = 30.0
+) -> CircuitBreaker:
+    """Return a shared named CircuitBreaker instance for an external provider."""
+    with _breakers_lock:
+        br = _breakers.get(name)
+        if br is None:
+            br = CircuitBreaker(
+                failure_threshold=failure_threshold,
+                recovery_timeout_seconds=recovery_timeout_seconds,
+            )
+            _breakers[name] = br
+        return br
+
+
+def reset_circuit_breakers() -> None:
+    """Reset all named breakers (used in tests)."""
+    with _breakers_lock:
+        _breakers.clear()

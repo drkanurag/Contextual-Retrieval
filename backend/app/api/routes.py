@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import mimetypes
 import secrets
 import time
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import (
     APIRouter,
@@ -48,6 +51,7 @@ from app.indexing.manager import get_index_manager
 from app.knowledge_graph.graph import get_authorized_subgraph, remove_document_from_kg
 from app.models.entities import (
     AuditLog,
+    AuthSession,
     Citation,
     Conversation,
     Document,
@@ -280,19 +284,41 @@ async def health_ready(response: Response) -> dict[str, Any]:
 
 
 @health_router.get("/metrics", tags=["Monitoring"])
-async def prometheus_metrics(request: Request) -> Response:
+async def prometheus_metrics(request: Request, db: AsyncSession = Depends(get_db)) -> Response:
     cfg = get_settings()
     auth_header = request.headers.get("Authorization", "")
-    if cfg.metrics_scrape_token and auth_header == f"Bearer {cfg.metrics_scrape_token}":
+    if cfg.metrics_scrape_token and hmac.compare_digest(auth_header, f"Bearer {cfg.metrics_scrape_token}"):
         body, content_type = render_prometheus_metrics()
         return Response(content=body, media_type=content_type)
-    # Fallback: accept valid admin JWT
+    # Fallback: validate live revocable AuthSession + current DB admin role (never stale JWT claim)
     token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.cookies.get("access_token")
     if token:
         from app.security.auth import decode_access_token
 
         payload = decode_access_token(token)
-        if payload.get("role") == RoleName.ADMIN.value:
+        tenant_id = str(payload["tenant_id"])
+        user_id = str(payload["sub"])
+        session_id = str(payload["sid"])
+        await set_tenant_context(db, tenant_id)
+        session = (
+            await db.execute(
+                select(AuthSession).where(
+                    AuthSession.id == session_id,
+                    AuthSession.tenant_id == tenant_id,
+                    AuthSession.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        now = datetime.now(UTC)
+        exp = session.expires_at if (session and session.expires_at.tzinfo is not None) else (session.expires_at.replace(tzinfo=UTC) if session else now)
+        if session is None or session.revoked or exp <= now:
+            raise AuthenticationError("Session has been revoked or expired.", code="session_revoked")
+        live_user = (
+            await db.execute(
+                select(User).where(User.id == user_id, User.tenant_id == tenant_id, User.is_active.is_(True))
+            )
+        ).scalar_one_or_none()
+        if live_user is not None and live_user.role and live_user.role.name == RoleName.ADMIN.value:
             body, content_type = render_prometheus_metrics()
             return Response(content=body, media_type=content_type)
         raise AuthorizationError("Administrator role or metrics scrape token required.")
@@ -335,10 +361,26 @@ async def login(payload: LoginRequest, response: Response, db: AsyncSession = De
         raise AuthenticationError("Invalid email or password.", code="invalid_credentials")
     settings = get_settings()
     role_name = user.role.name if user.role else RoleName.VIEWER.value
-    token = create_access_token(user_id=user.id, tenant_id=user.tenant_id, role=role_name, email=user.email)
-    _set_auth_cookie(response, token)
+    session_id = str(uuid4())
     await set_tenant_context(db, user.tenant_id)
-    await record_audit_event(db, tenant_id=user.tenant_id, actor_user_id=user.id, action="auth.login", resource_type="user", resource_id=user.id)
+    db.add(
+        AuthSession(
+            id=session_id,
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            expires_at=datetime.now(UTC) + timedelta(minutes=settings.access_token_expire_minutes),
+            revoked=False,
+        )
+    )
+    token = create_access_token(
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        role=role_name,
+        email=user.email,
+        session_id=session_id,
+    )
+    _set_auth_cookie(response, token)
+    await record_audit_event(db, tenant_id=user.tenant_id, actor_user_id=user.id, action="auth.login", resource_type="session", resource_id=session_id)
     await db.commit()
     return TokenResponse(
         access_token=token,
@@ -348,10 +390,77 @@ async def login(payload: LoginRequest, response: Response, db: AsyncSession = De
 
 
 @api_router.post("/auth/logout", tags=["Auth"])
-async def logout(response: Response) -> dict[str, bool]:
+async def logout(request: Request, response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, bool]:
+    auth_header = request.headers.get("Authorization", "")
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.cookies.get("access_token")
+    if token:
+        try:
+            from app.security.auth import decode_access_token
+
+            payload = decode_access_token(token)
+            tenant_id = str(payload["tenant_id"])
+            user_id = str(payload["sub"])
+            session_id = str(payload["sid"])
+            await set_tenant_context(db, tenant_id)
+            session = (
+                await db.execute(
+                    select(AuthSession).where(
+                        AuthSession.id == session_id,
+                        AuthSession.tenant_id == tenant_id,
+                        AuthSession.user_id == user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if session is not None and not session.revoked:
+                session.revoked = True
+                await record_audit_event(
+                    db,
+                    tenant_id=tenant_id,
+                    actor_user_id=user_id,
+                    action="auth.logout",
+                    resource_type="session",
+                    resource_id=session_id,
+                )
+                await db.commit()
+        except Exception:
+            # Always clear client cookies even if token is already expired/invalid
+            pass
     response.delete_cookie(key="access_token", path="/")
     response.delete_cookie(key="csrf_token", path="/")
     return {"logged_out": True}
+
+
+@api_router.post("/auth/logout-all", tags=["Auth"])
+async def logout_all(
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    await set_tenant_context(db, user.tenant_id)
+    sessions = (
+        await db.execute(
+            select(AuthSession).where(
+                AuthSession.tenant_id == user.tenant_id,
+                AuthSession.user_id == user.id,
+                AuthSession.revoked.is_(False),
+            )
+        )
+    ).scalars().all()
+    for s in sessions:
+        s.revoked = True
+    await record_audit_event(
+        db,
+        tenant_id=user.tenant_id,
+        actor_user_id=user.id,
+        action="auth.logout_all",
+        resource_type="user",
+        resource_id=user.id,
+        details={"revoked_sessions": len(sessions)},
+    )
+    await db.commit()
+    response.delete_cookie(key="access_token", path="/")
+    response.delete_cookie(key="csrf_token", path="/")
+    return {"revoked_sessions": len(sessions)}
 
 
 @api_router.post("/auth/register", response_model=TokenResponse, status_code=201, tags=["Auth"])
@@ -379,10 +488,27 @@ async def register(payload: RegisterRequest, response: Response, db: AsyncSessio
     )
     db.add(user)
     await db.flush()
+    session_id = str(uuid4())
+    await set_tenant_context(db, tenant.id)
+    db.add(
+        AuthSession(
+            id=session_id,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            expires_at=datetime.now(UTC) + timedelta(minutes=settings.access_token_expire_minutes),
+            revoked=False,
+        )
+    )
     await record_audit_event(db, tenant_id=tenant.id, actor_user_id=user.id, action="auth.register", resource_type="user", resource_id=user.id)
     await db.commit()
     await db.refresh(user)
-    token = create_access_token(user_id=user.id, tenant_id=user.tenant_id, role=role.name, email=user.email)
+    token = create_access_token(
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        role=role.name,
+        email=user.email,
+        session_id=session_id,
+    )
     _set_auth_cookie(response, token)
     return TokenResponse(
         access_token=token,
@@ -1500,7 +1626,55 @@ async def dashboard_summary(
         if is_admin_user
         else {"backend": settings.cache_backend, "hit_rate": 0.0, "hits": 0, "misses": 0, "scoped": True}
     )
-    indexes = get_index_manager().stats() if is_admin_user else {"authorized_chunks": chunk_total}
+    if is_admin_user:
+        tenant_chunks = int(
+            (
+                await db.execute(
+                    select(func.count(DocumentChunk.chunk_id))
+                    .join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id)
+                    .join(Document, DocumentChunk.document_id == Document.id)
+                    .where(
+                        DocumentChunk.tenant_id == user.tenant_id,
+                        Document.is_deleted.is_(False),
+                        Document.status == DocumentStatus.READY.value,
+                        DocumentVersion.is_active.is_(True),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        queued_jobs = int(
+            (
+                await db.execute(
+                    select(func.count(IngestionJob.id)).where(
+                        IngestionJob.tenant_id == user.tenant_id,
+                        IngestionJob.status.in_(["UPLOADED", "VALIDATING", "PARSING", "CHUNKING", "CONTEXTUALIZING", "EMBEDDING", "INDEXING"]),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        failed_jobs = int(
+            (
+                await db.execute(
+                    select(func.count(IngestionJob.id)).where(
+                        IngestionJob.tenant_id == user.tenant_id,
+                        IngestionJob.status.in_(["FAILED", "DEAD_LETTER"]),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        indexes: dict[str, Any] = {
+            "active_documents": ready_count,
+            "active_chunks": tenant_chunks,
+            "queued_jobs": queued_jobs,
+            "failed_or_dead_letter_jobs": failed_jobs,
+            "index_generation": settings.index_generation,
+            "storage_backend": "pgvector" if settings.is_postgres else "local_memory",
+        }
+    else:
+        indexes = {"authorized_chunks": chunk_total, "index_generation": settings.index_generation}
 
     return {
         "authorized_documents": len(auth_ids),
@@ -1566,7 +1740,38 @@ async def admin_overview(
             for a in audits
         ],
         "cache": get_cache(settings.cache_backend, settings.redis_url, settings.cache_default_ttl_seconds).stats(),
-        "indexes": get_index_manager().stats(),
+        "indexes": {
+            "active_documents": int(
+                (
+                    await db.execute(
+                        select(func.count(Document.id)).where(
+                            Document.tenant_id == admin.tenant_id,
+                            Document.is_deleted.is_(False),
+                            Document.status == DocumentStatus.READY.value,
+                        )
+                    )
+                ).scalar()
+                or 0
+            ),
+            "active_chunks": int(
+                (
+                    await db.execute(
+                        select(func.count(DocumentChunk.chunk_id))
+                        .join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id)
+                        .join(Document, DocumentChunk.document_id == Document.id)
+                        .where(
+                            DocumentChunk.tenant_id == admin.tenant_id,
+                            Document.is_deleted.is_(False),
+                            Document.status == DocumentStatus.READY.value,
+                            DocumentVersion.is_active.is_(True),
+                        )
+                    )
+                ).scalar()
+                or 0
+            ),
+            "index_generation": settings.index_generation,
+            "storage_backend": "pgvector" if settings.is_postgres else "local_memory",
+        },
     }
 
 

@@ -267,7 +267,17 @@ def test_exact_excerpt_citation_validation_rejects_fabricated_snippets():
     assert verified[0].source_id == "S1"
     assert verified[0].excerpt_valid is True
     assert verified[0].identity_valid is True
-    assert len(rejected) == 2  # S1 dup skipped after valid, S2 invalid excerpt, S99 invalid id
+    assert len(rejected) == 3  # S1 fake excerpt rejected (not masked), S2 invalid excerpt, S99 invalid id
+
+    # Multiple distinct valid claims referencing the same source are preserved
+    multi_verified, multi_rejected = validate_citations(
+        [
+            {"source_id": "S1", "document_id": "d1", "document_version": 1, "original_excerpt": "bearing temperature must not exceed 85", "claim": "bearing temperature must not exceed 85"},
+            {"source_id": "S1", "document_id": "d1", "document_version": 1, "original_excerpt": "during operation", "claim": "must not exceed 85 °C during operation"},
+        ],
+        [s1],
+    )
+    assert len(multi_verified) == 2 and multi_rejected == []
 
 
 # --- Contextualization, Embeddings, BM25, Query, Reranker, Security ---
@@ -362,7 +372,14 @@ def test_claim_entailment_and_circuit_breaker():
     )
     assert bad_pol is False
 
-    cb = CircuitBreaker(failure_threshold=2, recovery_timeout_seconds=10.0)
+    # Reverse polarity flip: dropping negation from source must also be rejected!
+    bad_pol_rev, _, _ = verify_claim_entailment(
+        "The pump must operate above 80 degrees.",
+        "The pump must not operate above 80 degrees.",
+    )
+    assert bad_pol_rev is False
+
+    cb = CircuitBreaker(failure_threshold=2, recovery_timeout_seconds=1.0)
     cb.before_call()
     cb.record_failure()
     assert cb.state == "closed"
@@ -370,5 +387,23 @@ def test_claim_entailment_and_circuit_breaker():
     assert cb.state == "open"
     with pytest.raises(CircuitOpenError):
         cb.before_call()
+    # Half-open trial failure must reset trial counter & re-open (no permanent deadlock)
+    cb._opened_at = cb._opened_at - 2.0  # type: ignore[operator]
+    assert cb.state == "half_open"
+    cb.before_call()
+    cb.record_failure()
+    assert cb.state == "open"
+    assert cb._half_open_trials == 0
     cb.record_success()
     assert cb.state == "closed"
+
+
+def test_pgvector_expression_validation():
+    from app.indexing.pgvector_store import resolve_pgvector_expression
+
+    assert resolve_pgvector_expression(384) == ("e.embedding_vec::vector(384)", "vector(384)")
+    assert resolve_pgvector_expression(3072) == ("e.embedding_vec::halfvec(3072)", "halfvec(3072)")
+    with pytest.raises(ValueError):
+        resolve_pgvector_expression(13)
+    with pytest.raises(ValueError):
+        resolve_pgvector_expression(384, column="drop table embeddings; --")

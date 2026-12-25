@@ -39,9 +39,13 @@ postgres = [
 parsers = [
     "pypdf>=7.2.0,<8.0.0",
     "python-docx>=1.1.2,<2.0.0",
-    "python-pptx>=1.0.2,<2.0.0",
-    "pillow>=13.1.0,<14.0.0",
     "openpyxl>=3.1.5,<4.0.0",
+]
+# Isolated optional PPTX extra: python-pptx depends transitively on Pillow,
+# whose latest PyPI release is 13.0.0 (CVE-2026-137940 has no upstream fix yet).
+pptx = [
+    "python-pptx>=1.0.2,<2.0.0",
+    "pillow>=13.0.0,<14.0.0",
 ]
 neural = [
     "sentence-transformers>=3.2.0,<4.0.0",

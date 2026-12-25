@@ -76,8 +76,8 @@ def verify_claim_entailment(claim: str, source: str) -> tuple[bool, float, str]:
         return False, min(score, 0.35), f"Unsupported number(s) in claim: {', '.join(sorted(missing_nums))}"
     claim_neg = bool(_NEGATION_RE.search(claim))
     src_neg = bool(_NEGATION_RE.search(source))
-    if claim_neg and not src_neg and score < 0.85:
-        return False, min(score, 0.4), "Polarity mismatch between claim and cited source."
+    if claim_neg != src_neg:
+        return False, min(score, 0.35), "Polarity mismatch (negation conflict) between claim and cited source."
     return (score >= 0.5), score, ("ok" if score >= 0.5 else "Insufficient lexical entailment with cited source.")
 
 
@@ -89,14 +89,12 @@ def validate_citations(
     source_map = {src.source_id: src for src in authorized_sources}
     verified: list[VerifiedCitation] = []
     rejected: list[str] = []
-    seen_ids: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
 
     for raw in raw_citations:
         sid = str(raw.get("source_id", "")).strip()
         if not sid or sid not in source_map:
             rejected.append(f"Citation '{sid or '(empty)'}' is not in authorized retrieved sources.")
-            continue
-        if sid in seen_ids:
             continue
         src = source_map[sid]
 
@@ -132,7 +130,10 @@ def validate_citations(
             rejected.append(f"Citation '{sid}' failed claim entailment: {reason}")
             continue
 
-        seen_ids.add(sid)
+        claim_key = (sid, normalize_excerpt(claim_text))
+        if claim_key in seen_pairs:
+            continue
+        seen_pairs.add(claim_key)
         verified.append(
             VerifiedCitation(
                 source_id=src.source_id,

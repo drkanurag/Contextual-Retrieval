@@ -1,7 +1,13 @@
 import type { MetadataRoute } from "next";
 
 export default function robots(): MetadataRoute.Robots {
-  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || "https://example.com").replace(/\/$/, "");
+  const configuredUrl = process.env.NEXT_PUBLIC_SITE_URL?.trim().replace(/\/$/, "");
+  if (!configuredUrl || configuredUrl.includes("example.com")) {
+    // Do not publish placeholder sitemap URLs or invite indexing on unconfigured deployments.
+    return {
+      rules: [{ userAgent: "*", disallow: ["/"] }],
+    };
+  }
   return {
     rules: [
       {
@@ -24,6 +30,6 @@ export default function robots(): MetadataRoute.Robots {
         ],
       },
     ],
-    sitemap: `${siteUrl}/sitemap.xml`,
+    sitemap: `${configuredUrl}/sitemap.xml`,
   };
 }

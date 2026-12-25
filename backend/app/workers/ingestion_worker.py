@@ -89,19 +89,59 @@ async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | Non
         claim = claimed
     job_id = claim.id
     stop_heartbeat = asyncio.Event()
-    renewal = asyncio.create_task(heartbeat(claim, stop_heartbeat))
-    storage = get_object_storage(cfg)
-    embedder = get_embedding_provider(cfg)
-    contextualizer = get_contextualizer(cfg)
-    idx_mgr = get_index_manager()
-    cache = get_cache(cfg.cache_backend, cfg.redis_url, cfg.cache_default_ttl_seconds)
-
+    renewal: asyncio.Task[None] | None = None
     ACTIVE_INGESTION_JOBS.inc()
     stage_timings: dict[str, float] = {}
     current_stage = DocumentStatus.VALIDATING.value
     committed_activation = False
 
     try:
+        renewal = asyncio.create_task(heartbeat(claim, stop_heartbeat))
+        try:
+            storage = get_object_storage(cfg)
+            embedder = get_embedding_provider(cfg)
+            contextualizer = get_contextualizer(cfg)
+            idx_mgr = get_index_manager()
+            cache = get_cache(cfg.cache_backend, cfg.redis_url, cfg.cache_default_ttl_seconds)
+        except Exception as init_exc:
+            safe_err = f"Provider initialization failed ({type(init_exc).__name__})."
+            async with factory() as err_db:
+                await set_tenant_context(err_db, claim.tenant_id)
+                try:
+                    await fence(err_db, claim)
+                except LostLease:
+                    return
+                ejob = (await err_db.execute(select(IngestionJob).where(IngestionJob.id == job_id))).scalar_one_or_none()
+                if ejob:
+                    ejob.status = DocumentStatus.FAILED.value if ejob.attempts < ejob.max_attempts else DocumentStatus.DEAD_LETTER.value
+                    ejob.available_at = datetime.now(UTC) + timedelta(seconds=min(300, 5 * 2 ** ejob.attempts))
+                    ejob.error_message = safe_err
+                    ejob.lease_expires_at = None
+                    ejob.completed_at = datetime.now(UTC)
+                    ever = (await err_db.execute(select(DocumentVersion).where(DocumentVersion.id == ejob.document_version_id))).scalar_one_or_none()
+                    if ever:
+                        ever.status = ejob.status
+                        ever.is_active = False
+                    edoc = (await err_db.execute(select(Document).where(Document.id == ejob.document_id))).scalar_one_or_none()
+                    if edoc and edoc.active_version == 0:
+                        edoc.status = ejob.status
+                        edoc.error_message = safe_err
+                    err_db.add(
+                        IngestionFailure(
+                            job_id=ejob.id,
+                            tenant_id=ejob.tenant_id,
+                            document_id=ejob.document_id,
+                            stage=current_stage,
+                            error_type=type(init_exc).__name__,
+                            error_detail=safe_err,
+                            retryable=ejob.attempts < ejob.max_attempts,
+                            quarantined=ejob.attempts >= ejob.max_attempts,
+                        )
+                    )
+                    await err_db.commit()
+            INGESTION_JOBS_TOTAL.labels(status=DocumentStatus.FAILED.value).inc()
+            logger.error("Ingestion job %s failed during initialization: %s", job_id, type(init_exc).__name__)
+            return
         async with factory() as db:
             await set_tenant_context(db, claim.tenant_id)
             db.info["claim"] = claim
@@ -311,13 +351,23 @@ async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | Non
                     if cfg.is_postgres:
                         await db.flush()
                         await upsert_pgvector_embedding(
-                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name,
-                            variant="original", vector=std_v, provider=embedder.provider_name,
+                            db,
+                            chunk_id=draft.chunk_id,
+                            tenant_id=doc.tenant_id,
+                            model_version=embedder.model_name,
+                            variant="original",
+                            vector=std_v,
+                            provider=embedder.provider_name,
                             index_generation=cfg.index_generation,
                         )
                         await upsert_pgvector_embedding(
-                            db, chunk_id=draft.chunk_id, model_version=embedder.model_name,
-                            variant="contextual", vector=ctx_v, provider=embedder.provider_name,
+                            db,
+                            chunk_id=draft.chunk_id,
+                            tenant_id=doc.tenant_id,
+                            model_version=embedder.model_name,
+                            variant="contextual",
+                            vector=ctx_v,
+                            provider=embedder.provider_name,
                             index_generation=cfg.index_generation,
                         )
                     if cfg.feature_knowledge_graph and not draft.is_parent_chunk:
@@ -448,7 +498,8 @@ async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | Non
                 logger.error("Ingestion job %s failed at %s: %s", job_id, current_stage, exc)
     finally:
         stop_heartbeat.set()
-        renewal.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await renewal
+        if renewal is not None:
+            renewal.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renewal
         ACTIVE_INGESTION_JOBS.dec()

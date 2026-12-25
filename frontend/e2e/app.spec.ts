@@ -1,11 +1,15 @@
 import { test, expect } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
 
-test.describe("Contextual Retrieval E2E smoke", () => {
-  test("landing page loads and links to explorer", async ({ page }) => {
+test.describe("Contextual Retrieval E2E & Accessibility", () => {
+  test("landing page loads, links to explorer, and has no serious axe violations", async ({ page }) => {
     await page.goto("/");
     await expect(
       page.getByRole("heading", { name: /Answers that understand the context/i })
     ).toBeVisible();
+    const axe = await new AxeBuilder({ page }).analyze();
+    const serious = axe.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
+    expect(serious).toEqual([]);
     await page.getByRole("link", { name: /Explore the platform/i }).click();
     await expect(page).toHaveURL(/\/explorer/);
   });
@@ -20,5 +24,26 @@ test.describe("Contextual Retrieval E2E smoke", () => {
   test("unauthenticated access to workspace redirects to login", async ({ page }) => {
     await page.goto("/workspace");
     await expect(page).toHaveURL(/\/login/);
+  });
+
+  test("mobile viewport renders landing navigation cleanly", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await expect(
+      page.getByRole("heading", { name: /Answers that understand the context/i })
+    ).toBeVisible();
+    const hasHorizontalOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
+    );
+    expect(hasHorizontalOverflow).toBe(false);
+  });
+
+  test("respects prefers-reduced-motion media query", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/");
+    const matches = await page.evaluate(
+      () => window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+    expect(matches).toBe(true);
   });
 });

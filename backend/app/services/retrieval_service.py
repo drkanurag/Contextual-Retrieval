@@ -93,7 +93,7 @@ async def execute_retrieval_pipeline(
         namespace="ret",
         tenant_id=user.tenant_id,
         permission_version=perm_version,
-        index_version=f"{embedder.provider_name}:{embedder.model_name}:{embedder.dimension}",
+        index_version=f"{embedder.provider_name}:{embedder.model_name}:{embedder.dimension}:{cfg.index_generation}",
         prompt_version=f"{cfg.contextualizer_prompt_version}:{cfg.reranker_provider}:{cfg.reranker_model_name}",
         payload={
             "q": pq.effective_query,
@@ -141,52 +141,56 @@ async def execute_retrieval_pipeline(
             and live[str(h["chunk_id"])][1] == h.get("document_version")
             and live[str(h["chunk_id"])][2] == cfg.index_generation
         ]
-        CACHE_EVENTS_TOTAL.labels(outcome="hit").inc()
-        elapsed = round((time.perf_counter() - t_start) * 1000.0, 3)
-        run = RetrievalRun(
-            tenant_id=user.tenant_id,
-            user_id=user.id,
-            query_text=query,
-            normalized_query=pq.effective_query,
-            intent=pq.intent.value,
-            config_json={"mode": mode, "top_k": top_k, "cache_hit": True},
-            latency_ms=elapsed,
-            stage_latencies_json={"cache_ms": elapsed},
-            candidate_count=len(safe_cached),
-            cache_hit=True,
-        )
-        db.add(run)
-        await db.commit()
-        await set_tenant_context(db, user.tenant_id)
-        cached_sources = [
-            AssembledSource(
-                source_id=h["source_id"],
-                chunk_id=h["chunk_id"],
-                document_id=h["document_id"],
-                document_version=h["document_version"],
-                title=h["title"],
-                page_number=h["page_number"],
-                section=h["section"],
-                original_text=h["original_text"],
-                source_location=h["source_location"],
-                rerank_score=h.get("rerank_score"),
-                rrf_score=h.get("rrf_score", 0.0),
-                contains_injection_signal=bool(h.get("contains_injection_signal", False)),
+        # If any cached item failed live revision/ACL validation, evict & re-retrieve instead of returning partial stale data.
+        if len(safe_cached) < len(cached_hits):
+            cache.delete(cache_key)
+        else:
+            CACHE_EVENTS_TOTAL.labels(outcome="hit").inc()
+            elapsed = round((time.perf_counter() - t_start) * 1000.0, 3)
+            run = RetrievalRun(
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                query_text=query,
+                normalized_query=pq.effective_query,
+                intent=pq.intent.value,
+                config_json={"mode": mode, "top_k": top_k, "cache_hit": True},
+                latency_ms=elapsed,
+                stage_latencies_json={"cache_ms": elapsed},
+                candidate_count=len(safe_cached),
+                cache_hit=True,
             )
-            for h in safe_cached
-        ]
-        RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()
-        return RetrievalPipelineOutput(
-            retrieval_run_id=run.id,
-            processed_query=pq,
-            sources=cached_sources,
-            hits=safe_cached,
-            cache_hit=True,
-            used_reranker_fallback=False,
-            latency_ms=elapsed,
-            stage_latencies_ms={"cache_ms": elapsed},
-            total_authorized_documents=len(auth_doc_ids),
-        )
+            db.add(run)
+            await db.commit()
+            await set_tenant_context(db, user.tenant_id)
+            cached_sources = [
+                AssembledSource(
+                    source_id=h["source_id"],
+                    chunk_id=h["chunk_id"],
+                    document_id=h["document_id"],
+                    document_version=h["document_version"],
+                    title=h["title"],
+                    page_number=h["page_number"],
+                    section=h["section"],
+                    original_text=h["original_text"],
+                    source_location=h["source_location"],
+                    rerank_score=h.get("rerank_score"),
+                    rrf_score=h.get("rrf_score", 0.0),
+                    contains_injection_signal=bool(h.get("contains_injection_signal", False)),
+                )
+                for h in safe_cached
+            ]
+            RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()
+            return RetrievalPipelineOutput(
+                retrieval_run_id=run.id,
+                processed_query=pq,
+                sources=cached_sources,
+                hits=safe_cached,
+                cache_hit=True,
+                used_reranker_fallback=False,
+                latency_ms=elapsed,
+                stage_latencies_ms={"cache_ms": elapsed},
+                total_authorized_documents=len(auth_doc_ids),
+            )
 
     CACHE_EVENTS_TOTAL.labels(outcome="miss").inc()
     idx_mgr = get_index_manager()

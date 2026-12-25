@@ -32,8 +32,8 @@ Status labels:
 | KG | Active-revision-scoped KG edges & stale-version cleanup | `IMPLEMENTED_AND_VERIFIED` | Schema + query join updated; note: KG is explorer-only, not yet injected into LLM prompt reasoning |
 | Frontend | Public landing `/`, isolated demo `/explorer`, `/workspace`, upgraded 3-panel `/chat`, adaptive `/pipeline` | `IMPLEMENTED_AND_VERIFIED` | `tsc --noEmit`, Vitest (4/4), and `next build` verified |
 | Frontend | Same-origin `/api/v1` proxy rewrite + session validation + stale-request cancellation | `IMPLEMENTED_AND_VERIFIED` | Implemented in `next.config.mjs`, `api.ts`, `Providers.tsx`, `chat/page.tsx` |
-| Auth | HttpOnly cookie + CSRF double-submit (`csrf_token` / `X-CSRF-Token`) + Bearer JWT | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` (403 on missing CSRF token) |
-| Monitoring | Bounded FastAPI route-template Prometheus labels + sanitized `/health/ready` | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` (no raw exceptions or public `indexes` leak) |
+| Auth | HttpOnly cookie + CSRF double-submit + revocable `AuthSession` (`/logout`, `/logout-all`, live `/metrics` check) | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` (403 on missing CSRF, immediate 401 after logout/logout-all) |
+| Monitoring | Bounded FastAPI route-template Prometheus labels + sanitized `/health/ready` + DB-backed tenant index stats | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` (no raw exceptions or public `indexes` leak) |
 | Admin Audit | Audit trail for `admin.cache.clear` | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` |
 | Frontend | Security headers (`nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`, `X-Robots-Tag`), `poweredByHeader: false` | `IMPLEMENTED_AND_VERIFIED` | Configured in `frontend/next.config.mjs` |
 | Frontend | App Router error/loading boundaries + SEO (`error.tsx`, `global-error.tsx`, `not-found.tsx`, `loading.tsx`, `robots.ts`, `sitemap.ts`) | `IMPLEMENTED_AND_VERIFIED` | Verified via `tsc --noEmit` and `next build` |

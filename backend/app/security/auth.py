@@ -48,6 +48,7 @@ def create_access_token(
     tenant_id: str,
     role: str,
     email: str,
+    session_id: str,
     expires_minutes: int | None = None,
 ) -> str:
     settings = get_settings()
@@ -58,6 +59,7 @@ def create_access_token(
         "tenant_id": tenant_id,
         "role": role,
         "email": email,
+        "sid": session_id,
         "typ": "access",
         "jti": secrets.token_hex(12),
         "iat": int(now.timestamp()),
@@ -74,6 +76,11 @@ def decode_access_token(token: str) -> dict[str, Any]:
         raise AuthenticationError("Access token has expired.", code="token_expired") from exc
     except jwt.PyJWTError as exc:
         raise AuthenticationError("Invalid access token.", code="invalid_token") from exc
-    if payload.get("typ") != "access" or not payload.get("sub") or not payload.get("tenant_id"):
+    if (
+        payload.get("typ") != "access"
+        or not payload.get("sub")
+        or not payload.get("tenant_id")
+        or not payload.get("sid")
+    ):
         raise AuthenticationError("Malformed access token payload.", code="invalid_token")
     return payload

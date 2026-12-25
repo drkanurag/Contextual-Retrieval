@@ -1,11 +1,18 @@
 "use client";
 
 import React, { useState } from "react";
+import dynamic from "next/dynamic";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 import { Download, Play, Loader2 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import type { EvaluationRunRecord } from "@/lib/types";
+
+const EvaluationChart = dynamic(() => import("@/components/EvaluationChart"), {
+  ssr: false,
+  loading: () => (
+    <div className="h-72 w-full animate-pulse rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]" />
+  ),
+});
 
 export default function EvaluationsPage() {
   const qc = useQueryClient();
@@ -28,7 +35,7 @@ export default function EvaluationsPage() {
     try {
       const created = await apiFetch<EvaluationRunRecord>("/evaluations", {
         method: "POST",
-        body: JSON.stringify({ name: `Ablation A–G (top_k=${topK})`, top_k: topK }),
+        body: JSON.stringify({ name: `Ablation A–H (top_k=${topK})`, top_k: topK }),
       });
       setSelectedId(created.id);
       qc.invalidateQueries({ queryKey: ["evaluations"] });
@@ -56,7 +63,7 @@ export default function EvaluationsPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Retrieval Evaluation & Ablations</h1>
           <p className="text-sm text-[var(--text-muted)]">
-            Reproducible comparisons of configurations A–G on the reference dataset with 95% bootstrap CIs.
+            Reproducible comparisons of configurations A–H on the reference dataset with 95% bootstrap CIs.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -67,7 +74,7 @@ export default function EvaluationsPage() {
           </select>
           <button onClick={handleRun} disabled={running} className="btn-primary inline-flex items-center gap-1.5 text-xs">
             {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-            Run Ablation A–G
+            Run Ablation A–H
           </button>
           {activeRun && (
             <button onClick={exportJson} className="btn-secondary inline-flex items-center gap-1.5 text-xs">
@@ -85,7 +92,7 @@ export default function EvaluationsPage() {
         <div className="card p-10 text-center space-y-3">
           <p className="text-sm font-medium">No benchmark runs recorded yet.</p>
           <p className="text-xs text-[var(--text-muted)]">
-            Click <strong>Run Ablation A–G</strong> to execute real retrieval, citation, and abstention measurements.
+            Click <strong>Run Ablation A–H</strong> to execute real retrieval, citation, and abstention measurements.
           </p>
         </div>
       ) : (
@@ -108,20 +115,7 @@ export default function EvaluationsPage() {
               </select>
             </div>
 
-            <div className="h-72 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={exps}>
-                  <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                  <XAxis dataKey="code" />
-                  <YAxis domain={[0, 1]} />
-                  <Tooltip />
-                  <Legend />
-                  <Bar dataKey="mrr" name="MRR" fill="#4f46e5" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="ndcg_at_k" name="NDCG@K" fill="#10b981" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="recall_at_k" name="Recall@K" fill="#f59e0b" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            <EvaluationChart data={exps} />
           </div>
 
           <div className="card overflow-x-auto">
