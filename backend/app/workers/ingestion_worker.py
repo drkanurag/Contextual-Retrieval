@@ -457,7 +457,7 @@ async def process_ingestion_job(job_id: str | JobClaim, settings: Settings | Non
                             standard_vector=std_v,
                             contextual_vector=ctx_v,
                         )
-                    cache.invalidate_tenant(doc.tenant_id)
+                    await asyncio.to_thread(cache.invalidate_tenant, doc.tenant_id)
                 except Exception as pub_exc:
                     # DB revision is already safely READY; log for outbox replay instead of falsely marking FAILED
                     logger.error("Post-commit live index publication error for doc %s: %s", doc.id, pub_exc)

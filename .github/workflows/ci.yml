@@ -144,6 +144,11 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
+      - name: Build frontend before E2E startup
+        working-directory: frontend
+        env:
+          BACKEND_INTERNAL_URL: http://127.0.0.1:8000
+        run: npm run build
       - name: Start backend & run E2E + axe suite
         env:
           APP_ENV: development
@@ -156,17 +161,29 @@ jobs:
           mkdir -p backend/data
           (cd backend && uvicorn app.main:app --host 127.0.0.1 --port 8000) &
           BACK_PID=$!
-          trap "kill $BACK_PID || true" EXIT
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health/live && break; sleep 1; done
-          (cd frontend && npm run build && npx next start -H 127.0.0.1 -p 3000) &
+          trap "kill $BACK_PID 2>/dev/null || true" EXIT
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health/ready; then READY=1; break; fi
+            sleep 1
+          done
+          test "$READY" -eq 1
+          (cd frontend && npx next start -H 127.0.0.1 -p 3000) &
           FRONT_PID=$!
-          trap "kill $BACK_PID $FRONT_PID || true" EXIT
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000 && break; sleep 1; done
+          trap "kill $BACK_PID $FRONT_PID 2>/dev/null || true" EXIT
+          READY_FE=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000 >/dev/null; then READY_FE=1; break; fi
+            sleep 1
+          done
+          test "$READY_FE" -eq 1
           cd frontend && PLAYWRIGHT_BASE_URL=http://127.0.0.1:3000 npm run test:e2e
-      - name: Upload Playwright report on failure
+      - name: Upload Playwright report & test artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
-          path: frontend/playwright-report/
+          name: playwright-artifacts
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
           retention-days: 7

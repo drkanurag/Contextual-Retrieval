@@ -7,7 +7,7 @@ knowledge graph edges, and retrieval traces.
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AuthorizationError
@@ -53,13 +53,14 @@ async def get_tenant_permission_version(db: AsyncSession, tenant_id: str) -> int
 
 
 async def bump_tenant_permission_version(db: AsyncSession, tenant_id: str) -> int:
-    stmt = select(Tenant).where(Tenant.id == tenant_id)
-    tenant = (await db.execute(stmt)).scalar_one_or_none()
-    if tenant is None:
-        return 1
-    tenant.permission_version += 1
-    await db.flush()
-    return tenant.permission_version
+    stmt = (
+        update(Tenant)
+        .where(Tenant.id == tenant_id)
+        .values(permission_version=Tenant.permission_version + 1)
+        .returning(Tenant.permission_version)
+    )
+    val = (await db.execute(stmt)).scalar_one_or_none()
+    return int(val or 1)
 
 
 async def _has_document_grant(

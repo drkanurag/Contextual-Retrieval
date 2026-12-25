@@ -464,3 +464,52 @@ async def test_historical_revision_redaction_and_error_sanitization():
     assert "pass@" not in sanitized
     assert "secret.tok" not in sanitized
     assert "sk-1234567890" not in sanitized
+
+
+def test_circuit_breaker_release_half_open_and_redis_adapter_type_safety():
+    from app.core.cache import RedisCacheAdapter
+
+    cb = CircuitBreaker(failure_threshold=1, recovery_timeout_seconds=1.0)
+    cb.record_failure()
+    assert cb.state == "open"
+    cb._opened_at = cb._opened_at - 2.0  # type: ignore[operator]
+    assert cb.state == "half_open"
+    cb.before_call()
+    # Second concurrent call blocked while trial slot held
+    with pytest.raises(CircuitOpenError):
+        cb.before_call()
+    # Cancelled trial releases slot so recovery isn't stuck
+    cb.release_half_open()
+    cb.before_call()
+    cb.record_success()
+    assert cb.state == "closed"
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {"k_bad": "{not-json", "k_ok": '{"ok": true}'}
+
+        def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        def delete(self, *keys: str) -> int:
+            n = 0
+            for k in keys:
+                if k in self.data:
+                    del self.data[k]
+                    n += 1
+            return n
+
+        def scan_iter(self, match: str, count: int = 200):
+            return list(self.data.keys())
+
+    adapter = object.__new__(RedisCacheAdapter)
+    adapter._client = _FakeRedis()
+    adapter.default_ttl_seconds = 60
+    adapter._hits = 0
+    adapter._misses = 0
+
+    assert adapter.get("k_bad") is None
+    assert "k_bad" not in adapter._client.data
+    assert adapter.get("k_ok") == {"ok": True}
+    assert adapter._delete_batch(["k_ok"]) == 1
+    assert adapter._delete_batch([]) == 0

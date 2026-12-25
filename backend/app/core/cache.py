@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from collections import OrderedDict
 from typing import Any, Protocol
+
+_cache_logger = logging.getLogger(__name__)
 
 
 class CacheBackend(Protocol):
@@ -112,8 +115,17 @@ class RedisCacheAdapter:
         if raw is None:
             self._misses += 1
             return None
+        if not isinstance(raw, (str, bytes, bytearray)):
+            raise TypeError(f"Unexpected Redis GET response type: {type(raw).__name__}")
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            _cache_logger.warning("Corrupted JSON entry evicted from Redis cache.")
+            self.delete(key)
+            self._misses += 1
+            return None
         self._hits += 1
-        return json.loads(raw)
+        return value
 
     def set(self, key: str, value: Any, ttl_seconds: int | None = None) -> None:
         ttl = self.default_ttl_seconds if ttl_seconds is None else max(1, ttl_seconds)
@@ -122,16 +134,24 @@ class RedisCacheAdapter:
     def delete(self, key: str) -> None:
         self._client.delete(key)
 
+    def _delete_batch(self, keys: list[str]) -> int:
+        if not keys:
+            return 0
+        deleted_count = self._client.delete(*keys)
+        if not isinstance(deleted_count, int):
+            raise TypeError(f"Unexpected Redis DELETE response type: {type(deleted_count).__name__}")
+        return deleted_count
+
     def _delete_pattern_batched(self, pattern: str, batch_size: int = 200) -> int:
         deleted = 0
         batch: list[str] = []
         for key in self._client.scan_iter(match=pattern, count=batch_size):
-            batch.append(key)
+            batch.append(str(key))
             if len(batch) >= batch_size:
-                deleted += int(self._client.delete(*batch))
+                deleted += self._delete_batch(batch)
                 batch.clear()
         if batch:
-            deleted += int(self._client.delete(*batch))
+            deleted += self._delete_batch(batch)
         return deleted
 
     def invalidate_prefix(self, prefix: str) -> int:

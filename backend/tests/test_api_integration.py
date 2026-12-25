@@ -286,3 +286,31 @@ async def test_session_revocation_logout_and_logout_all(test_client):
     assert res_all.json()["revoked_sessions"] >= 1
     assert (await client.get("/api/v1/auth/me", headers=h2)).status_code == 401
     assert (await client.get("/metrics", headers=h2)).status_code == 401
+
+
+@pytest.mark.security
+async def test_logout_requires_csrf_for_cookies_and_fails_closed_on_db_error(test_client, monkeypatch):
+    client, settings = test_client
+    login_res = await client.post(
+        "/api/v1/auth/login",
+        json={"email": settings.demo_user_email, "password": settings.demo_user_password},
+    )
+    assert login_res.status_code == 200
+    assert "access_token" in login_res.cookies
+    tok = login_res.json()["access_token"]
+
+    # Cookie-authenticated logout without matching X-CSRF-Token must fail closed (403)
+    bad_csrf = await client.post("/api/v1/auth/logout")
+    assert bad_csrf.status_code == 403
+
+    # DB failure during logout revocation must return 503 with logged_out=False (not silent 200)
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    async def _boom_commit(self):
+        raise RuntimeError("simulated-db-outage")
+
+    monkeypatch.setattr(AsyncSession, "commit", _boom_commit)
+    err_res = await client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {tok}"})
+    assert err_res.status_code == 503
+    assert err_res.json() == {"logged_out": False}
+    monkeypatch.undo()

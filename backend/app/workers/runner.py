@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 import signal
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -74,16 +75,30 @@ async def run_worker_loop(poll_interval_seconds: float = 1.5) -> None:
                 loop.add_signal_handler(sig, stop_event.set)
 
     logger.info("Durable ingestion worker started: %s", worker_id)
+    consecutive_errors = 0
     try:
         while not stop_event.is_set():
-            factory = get_session_factory()
-            async with factory() as db:
-                job_id = await claim_next_queued_job(db, worker_id=worker_id, lease_seconds=cfg.worker_lease_seconds)
-            if job_id is not None:
-                await process_ingestion_job(job_id, cfg)
-            await process_pending_outbox_events(limit=5)
+            try:
+                factory = get_session_factory()
+                async with factory() as db:
+                    job_id = await claim_next_queued_job(db, worker_id=worker_id, lease_seconds=cfg.worker_lease_seconds)
+                if job_id is not None:
+                    await process_ingestion_job(job_id, cfg)
+                await process_pending_outbox_events(limit=5)
+                consecutive_errors = 0
+                wait_s = poll_interval_seconds
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.error(
+                    "Worker loop transient failure (%d): %s",
+                    consecutive_errors,
+                    type(exc).__name__,
+                )
+                wait_s = min(60.0, poll_interval_seconds * (2 ** min(consecutive_errors, 5))) + random.uniform(0.0, 2.0)
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_seconds)
+                await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
     finally:
         await dispose_engine()
         logger.info("Durable ingestion worker stopped cleanly: %s", worker_id)

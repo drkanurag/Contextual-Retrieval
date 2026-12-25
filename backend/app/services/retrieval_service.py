@@ -107,7 +107,7 @@ async def execute_retrieval_pipeline(
             "k": eff_k,
         },
     )
-    cached_hits = cache.get(cache_key)
+    cached_hits = await asyncio.to_thread(cache.get, cache_key)
     if cached_hits is not None:
         # Defense-in-depth: revalidate document, active revision, chunk identity and generation.
         cached_chunk_ids = [str(h.get("chunk_id", "")) for h in cached_hits if h.get("chunk_id")]
@@ -143,7 +143,7 @@ async def execute_retrieval_pipeline(
         ]
         # If any cached item failed live revision/ACL validation, evict & re-retrieve instead of returning partial stale data.
         if len(safe_cached) < len(cached_hits):
-            cache.delete(cache_key)
+            await asyncio.to_thread(cache.delete, cache_key)
         else:
             CACHE_EVENTS_TOTAL.labels(outcome="hit").inc()
             elapsed = round((time.perf_counter() - t_start) * 1000.0, 3)
@@ -429,7 +429,7 @@ async def execute_retrieval_pipeline(
     await db.commit()
     await set_tenant_context(db, user.tenant_id)
 
-    cache.set(cache_key, hits, ttl_seconds=cfg.cache_default_ttl_seconds)
+    await asyncio.to_thread(cache.set, cache_key, hits, cfg.cache_default_ttl_seconds)
     RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()
     RETRIEVAL_LATENCY_MS.labels(mode=mode).observe(elapsed)
 

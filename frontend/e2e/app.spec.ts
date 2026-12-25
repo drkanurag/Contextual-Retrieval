@@ -38,12 +38,19 @@ test.describe("Contextual Retrieval E2E & Accessibility", () => {
     expect(hasHorizontalOverflow).toBe(false);
   });
 
-  test("respects prefers-reduced-motion media query", async ({ page }) => {
+  test("respects prefers-reduced-motion media query and disables CSS animations", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/");
-    const matches = await page.evaluate(
-      () => window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    );
-    expect(matches).toBe(true);
+    const result = await page.evaluate(() => {
+      const matches = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const animations = document.getAnimations({ subtree: true });
+      const activeLongAnimations = animations.filter((a) => {
+        const timing = a.effect?.getComputedTiming();
+        return typeof timing?.duration === "number" && timing.duration > 50;
+      }).length;
+      return { matches, activeLongAnimations };
+    });
+    expect(result.matches).toBe(true);
+    expect(result.activeLongAnimations).toBe(0);
   });
 });

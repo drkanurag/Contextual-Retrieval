@@ -393,39 +393,61 @@ async def login(payload: LoginRequest, response: Response, db: AsyncSession = De
 @api_router.post("/auth/logout", tags=["Auth"])
 async def logout(request: Request, response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, bool]:
     auth_header = request.headers.get("Authorization", "")
-    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.cookies.get("access_token")
-    if token:
-        try:
-            from app.security.auth import decode_access_token
+    used_cookie = False
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+    elif "access_token" in request.cookies:
+        token = request.cookies.get("access_token") or ""
+        used_cookie = True
+    else:
+        token = ""
 
+    if used_cookie:
+        csrf_cookie = request.cookies.get("csrf_token", "")
+        csrf_header = request.headers.get("X-CSRF-Token", "")
+        if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+            raise AuthorizationError("Invalid or missing CSRF token.", code="csrf_invalid")
+
+    if token:
+        from app.security.auth import decode_access_token
+
+        try:
             payload = decode_access_token(token)
+        except AuthenticationError:
+            # Invalid or expired token: safe to clear client cookies.
+            payload = None
+
+        if payload is not None:
             tenant_id = str(payload["tenant_id"])
             user_id = str(payload["sub"])
             session_id = str(payload["sid"])
-            await set_tenant_context(db, tenant_id)
-            session = (
-                await db.execute(
-                    select(AuthSession).where(
-                        AuthSession.id == session_id,
-                        AuthSession.tenant_id == tenant_id,
-                        AuthSession.user_id == user_id,
+            try:
+                await set_tenant_context(db, tenant_id)
+                session = (
+                    await db.execute(
+                        select(AuthSession).where(
+                            AuthSession.id == session_id,
+                            AuthSession.tenant_id == tenant_id,
+                            AuthSession.user_id == user_id,
+                        )
                     )
-                )
-            ).scalar_one_or_none()
-            if session is not None and not session.revoked:
-                session.revoked = True
-                await record_audit_event(
-                    db,
-                    tenant_id=tenant_id,
-                    actor_user_id=user_id,
-                    action="auth.logout",
-                    resource_type="session",
-                    resource_id=session_id,
-                )
-                await db.commit()
-        except Exception:
-            # Always clear client cookies even if token is already expired/invalid
-            pass
+                ).scalar_one_or_none()
+                if session is not None and not session.revoked:
+                    session.revoked = True
+                    await record_audit_event(
+                        db,
+                        tenant_id=tenant_id,
+                        actor_user_id=user_id,
+                        action="auth.logout",
+                        resource_type="session",
+                        resource_id=session_id,
+                    )
+                    await db.commit()
+            except Exception as exc:
+                await db.rollback()
+                _routes_logger.error("Failed to revoke session during logout: %s", type(exc).__name__)
+                response.status_code = 503
+                return {"logged_out": False}
     response.delete_cookie(key="access_token", path="/")
     response.delete_cookie(key="csrf_token", path="/")
     return {"logged_out": True}
@@ -1793,7 +1815,10 @@ async def admin_clear_cache(
 ) -> dict[str, Any]:
     settings = get_settings()
     await set_tenant_context(db, admin.tenant_id)
-    cleared = get_cache(settings.cache_backend, settings.redis_url, settings.cache_default_ttl_seconds).invalidate_tenant(admin.tenant_id)
+    cleared = await asyncio.to_thread(
+        get_cache(settings.cache_backend, settings.redis_url, settings.cache_default_ttl_seconds).invalidate_tenant,
+        admin.tenant_id,
+    )
     await record_audit_event(
         db,
         tenant_id=admin.tenant_id,

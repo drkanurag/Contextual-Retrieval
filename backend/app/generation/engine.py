@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -455,14 +456,26 @@ class OllamaLLM:
             f"[{s.source_id}] ({s.title}, p.{s.page_number}): {s.original_text}" for s in sources
         )
         prompt = f"{GENERATION_SYSTEM_PROMPT}\n\nEVIDENCE:\n{evidence}\n\nQUESTION:\n{query}"
-        async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
-            resp = await client.post(
-                f"{self.base_url}/api/generate",
-                json={"model": self.model_name, "prompt": prompt, "format": "json", "stream": False},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        parsed = json.loads(data["response"])
+        breaker = get_circuit_breaker(f"llm:{self.provider_name}:{self.model_name}")
+        breaker.before_call()
+        try:
+            async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
+                resp = await client.post(
+                    f"{self.base_url}/api/generate",
+                    json={"model": self.model_name, "prompt": prompt, "format": "json", "stream": False},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            parsed = json.loads(data["response"])
+            if not isinstance(parsed, dict):
+                raise ExternalProviderError("Ollama returned non-object JSON payload.")
+        except asyncio.CancelledError:
+            breaker.release_half_open()
+            raise
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
         return parsed, {"prompt_tokens": estimate_tokens(prompt), "completion_tokens": estimate_tokens(str(parsed))}
 
 
@@ -535,7 +548,10 @@ async def generate_grounded_answer(
         actual_model = fb.model_name
         used_fallback = True
 
-    raw_citations = payload.get("citations") or []
+    if not isinstance(payload, dict):
+        payload = {}
+    raw_cits_obj = payload.get("citations")
+    raw_citations = [c for c in raw_cits_obj if isinstance(c, dict)] if isinstance(raw_cits_obj, list) else []
     verified_citations, rejected = validate_citations(raw_citations, assembled)
 
     status = str(payload.get("evidence_status") or EvidenceStatus.PARTIALLY_SUPPORTED.value)

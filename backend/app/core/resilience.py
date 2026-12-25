@@ -50,6 +50,12 @@ class CircuitBreaker:
                 self._opened_at = time.monotonic()
                 self._half_open_trials = 0
 
+    def release_half_open(self) -> None:
+        """Release a half-open trial slot when a request is cancelled before completion."""
+        with self._lock:
+            if self._opened_at is not None and self._half_open_trials > 0:
+                self._half_open_trials -= 1
+
     @property
     def state(self) -> str:
         with self._lock:
