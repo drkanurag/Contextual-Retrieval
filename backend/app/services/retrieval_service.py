@@ -113,10 +113,21 @@ async def execute_retrieval_pipeline(
             "k": eff_k,
         },
     )
-    cached_hits = await asyncio.to_thread(cache.get, cache_key)
-    if cached_hits is not None and (not isinstance(cached_hits, list) or not all(isinstance(h, dict) for h in cached_hits)):
-        await asyncio.to_thread(cache.delete, cache_key)
-        cached_hits = None
+    cached_entry = await asyncio.to_thread(cache.get, cache_key)
+    cached_hits: list[dict[str, Any]] | None = None
+    cached_used_fallback = False
+    if cached_entry is not None:
+        if (
+            isinstance(cached_entry, dict)
+            and cached_entry.get("schema_version") == 2
+            and isinstance(cached_entry.get("hits"), list)
+            and all(isinstance(h, dict) for h in cached_entry["hits"])
+        ):
+            cached_hits = cached_entry["hits"]
+            cached_used_fallback = bool(cached_entry.get("used_reranker_fallback", False))
+        else:
+            # Evict legacy/malformed cache entries cleanly instead of guessing provenance.
+            await asyncio.to_thread(cache.delete, cache_key)
     if cached_hits is not None:
         # Defense-in-depth: revalidate document, active revision, chunk identity and generation.
         cached_chunk_ids = [str(h.get("chunk_id", "")) for h in cached_hits if h.get("chunk_id")]
@@ -169,8 +180,7 @@ async def execute_retrieval_pipeline(
                 cache_hit=True,
             )
             db.add(run)
-            await db.commit()
-            await set_tenant_context(db, user.tenant_id)
+            await db.flush()
             cached_sources = [
                 AssembledSource(
                     source_id=h["source_id"],
@@ -195,7 +205,7 @@ async def execute_retrieval_pipeline(
                 sources=cached_sources,
                 hits=safe_cached,
                 cache_hit=True,
-                used_reranker_fallback=False,
+                used_reranker_fallback=cached_used_fallback,
                 latency_ms=elapsed,
                 stage_latencies_ms={"cache_ms": elapsed},
                 total_authorized_documents=len(auth_doc_ids),
@@ -273,7 +283,7 @@ async def execute_retrieval_pipeline(
                     chunk_id=h.chunk_id,
                     dense_rank=h.rank,
                     dense_score=h.score,
-                    rrf_score=h.score,
+                    rrf_score=0.0,
                     final_rank=h.rank,
                 )
                 for h in pg_hits
@@ -437,10 +447,17 @@ async def execute_retrieval_pipeline(
                 final_rank=idx,
             )
         )
-    await db.commit()
-    await set_tenant_context(db, user.tenant_id)
+    await db.flush()
 
-    await asyncio.to_thread(cache.set, cache_key, hits, cfg.cache_default_ttl_seconds)
+    if not used_fallback:
+        cache_envelope = {
+            "schema_version": 2,
+            "hits": hits,
+            "used_reranker_fallback": False,
+            "requested_reranker": f"{cfg.reranker_provider}:{cfg.reranker_model_name}" if use_reranker else "none",
+            "index_generation": cfg.index_generation,
+        }
+        await asyncio.to_thread(cache.set, cache_key, cache_envelope, cfg.cache_default_ttl_seconds)
     RETRIEVAL_QUERIES_TOTAL.labels(mode=mode, intent=pq.intent.value).inc()
     RETRIEVAL_LATENCY_MS.labels(mode=mode).observe(elapsed)
 

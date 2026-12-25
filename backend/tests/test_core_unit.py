@@ -586,3 +586,120 @@ async def test_claim_level_answer_assembly_drops_unsupported_claims():
     assert ans.evidence_status == "PARTIALLY_SUPPORTED"
     assert len(ans.citations) == 1
     assert len(ans.rejected_citations) == 1
+
+
+@pytest.mark.parametrize(
+    "claim,source",
+    [
+        (
+            "PUMP-101 maximum pressure is 90 psi.",
+            "PUMP-101 maximum pressure is 40 psi. PUMP-102 maximum pressure is 90 psi.",
+        ),
+        (
+            "Revenue grew 20%.",
+            "Revenue grew 20 million.",
+        ),
+        (
+            "The balance is 45 USD.",
+            "The balance is -45 USD.",
+        ),
+    ],
+)
+def test_reject_incorrect_factual_claims(claim: str, source: str):
+    supported, _, _ = verify_claim_entailment(claim, source)
+    assert supported is False
+
+
+def test_accept_correct_factual_claims():
+    ok1, _, _ = verify_claim_entailment(
+        "PUMP-101 maximum pressure is 40 psi.",
+        "PUMP-101 maximum pressure is 40 psi. PUMP-102 maximum pressure is 90 psi.",
+    )
+    ok2, _, _ = verify_claim_entailment(
+        "Revenue grew 20000000.",
+        "Revenue grew 20 million.",
+    )
+    ok3, _, _ = verify_claim_entailment(
+        "The balance is -45 USD.",
+        "The balance is \u221245 USD.",
+    )
+    assert ok1 is True and ok2 is True and ok3 is True
+
+
+def test_concurrent_failure_after_success():
+    cb = CircuitBreaker(failure_threshold=1)
+    first = cb.before_call()
+    second = cb.before_call()
+    cb.record_success(first)
+    cb.record_failure(second)
+    assert cb.state == "open"
+
+
+def test_context_dedup_full_content_and_strict_token_budget():
+    from app.generation.engine import assemble_context
+
+    intro = "Standard operating procedure for primary coolant circulation pumps in plant unit four. " * 4
+    s1 = AssembledSource("S1", "c1", "d1", 1, "Doc A", 1, "S", intro + "Maximum pressure is 40 psi.", "p1")
+    s2 = AssembledSource("S2", "c2", "d2", 1, "Doc B", 1, "S", intro + "Maximum pressure is 90 psi.", "p2")
+    out = assemble_context([s1, s2], max_tokens=2000)
+    assert len(out) == 2
+    assert s1.source_id == "S1" and out[1].source_id == "S2"
+
+    # Strict token budget must skip even the FIRST oversized passage
+    huge = AssembledSource("S1", "ch", "dh", 1, "Huge", 1, "S", "word " * 500, "p1")
+    assert assemble_context([huge], max_tokens=80) == []
+
+
+async def test_uncited_claim_prevents_supported_status():
+    from app.generation.engine import generate_grounded_answer
+    from app.retrieval.query_processor import QueryIntent
+
+    class _UncitedMixProvider:
+        provider_name = "mock_external"
+        model_name = "mock-v2"
+
+        async def generate(self, **kwargs):
+            return (
+                {
+                    "claims": [
+                        {
+                            "claim_id": "C1",
+                            "text": "Maximum bearing temperature must not exceed 85 C.",
+                            "citations": [
+                                {"source_id": "S1", "original_excerpt": "Maximum bearing temperature must not exceed 85 C."}
+                            ],
+                        },
+                        {
+                            "claim_id": "C2",
+                            "text": "System passed all audits with zero warnings.",
+                            "citations": [],
+                        },
+                    ],
+                },
+                {"prompt_tokens": 5, "completion_tokens": 5},
+            )
+
+    src = AssembledSource("S1", "c1", "d1", 1, "SOP", 1, "Limits", "Maximum bearing temperature must not exceed 85 C.", "p1")
+    ans = await generate_grounded_answer(
+        query="bearing temperature",
+        intent=QueryIntent.SEMANTIC_SEARCH,
+        sources=[src],
+        llm_provider=_UncitedMixProvider(),
+        allow_fallback=False,
+    )
+    assert ans.evidence_status == "PARTIALLY_SUPPORTED"
+    assert "zero warnings" not in ans.answer
+
+
+async def test_demo_controlled_comparison_modes():
+    from app.services.demo_service import PrebuiltDemoService
+
+    svc = PrebuiltDemoService()
+    res_only = await svc.compare("ALM-309 cavitation alert", top_k=3, comparison_mode="contextual_only")
+    assert res_only["candidate_pool"] == 30
+    assert res_only["traditional"]["reranked"] is False
+    assert res_only["contextual"]["reranked"] is False
+
+    res_rr = await svc.compare("ALM-309 cavitation alert", top_k=3, comparison_mode="contextual_rerank")
+    assert res_rr["traditional"]["reranked"] is True
+    assert res_rr["contextual"]["reranked"] is True

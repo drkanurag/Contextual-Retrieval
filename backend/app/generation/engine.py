@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 import httpx
@@ -97,27 +99,36 @@ class LLMProvider(Protocol):
     ) -> tuple[dict[str, Any], dict[str, int]]: ...
 
 
+def evidence_fingerprint(text: str) -> str:
+    """Full-content NFC-normalized SHA-256 fingerprint (never truncates to a prefix)."""
+    normalized = unicodedata.normalize("NFC", text)
+    normalized = " ".join(normalized.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def assemble_context(
     sources: list[AssembledSource],
     *,
     max_tokens: int = 3000,
+    reserved_tokens: int = 0,
 ) -> list[AssembledSource]:
-    """Select unique original passages within token budget, preserving source order."""
+    """Select unique original passages strictly within token budget without mutating caller objects."""
     selected: list[AssembledSource] = []
     seen_hashes: set[str] = set()
-    used_tokens = 0
+    used_tokens = max(0, reserved_tokens)
     for src in sources:
-        fingerprint = re.sub(r"\W+", "", src.original_text.lower())[:200]
+        fingerprint = evidence_fingerprint(src.original_text)
         if fingerprint in seen_hashes:
             continue
         cost = estimate_tokens(src.original_text) + 30
-        if selected and used_tokens + cost > max_tokens:
+        remaining = max_tokens - used_tokens
+        if remaining <= 0:
             break
+        if cost > remaining:
+            continue
         seen_hashes.add(fingerprint)
-        selected.append(src)
+        selected.append(replace(src, source_id=f"S{len(selected) + 1}"))
         used_tokens += cost
-    for idx, src in enumerate(selected, start=1):
-        src.source_id = f"S{idx}"
     return selected
 
 
@@ -581,41 +592,83 @@ async def generate_grounded_answer(
     if not isinstance(payload, dict):
         payload = {}
     raw_citations: list[dict[str, Any]] = []
+    uncited_claims = 0
+    malformed_claims = 0
+    rejected_claim_count = 0
+    validated_claim_texts: list[str] = []
+    rejected_details: list[str] = []
+
+    verified_citations: list[VerifiedCitation] = []
+    seen_verified_keys: set[tuple[str, str]] = set()
     claims_obj = payload.get("claims")
     if isinstance(claims_obj, list):
-        for item in claims_obj:
+        for idx, item in enumerate(claims_obj, start=1):
             if not isinstance(item, dict):
+                malformed_claims += 1
+                rejected_details.append(f"Claim #{idx} is malformed (expected object).")
                 continue
             ctext = str(item.get("text") or "").strip()
             if not ctext:
+                malformed_claims += 1
+                rejected_details.append(f"Claim #{idx} omitted required text.")
                 continue
             item_cits = item.get("citations")
-            if isinstance(item_cits, list):
-                for rc in item_cits:
-                    if isinstance(rc, dict):
-                        merged_rc = dict(rc)
-                        # The enclosing claim is authoritative; nested claim fields cannot override it.
-                        merged_rc["claim"] = ctext
-                        raw_citations.append(merged_rc)
+            if not isinstance(item_cits, list) or not item_cits:
+                uncited_claims += 1
+                rejected_details.append(f"Claim '{ctext[:80]}' has no citations.")
+                continue
+            per_claim_raw: list[dict[str, Any]] = []
+            for rc in item_cits:
+                if isinstance(rc, dict):
+                    merged_rc = dict(rc)
+                    # The enclosing claim is authoritative; nested claim fields cannot override it.
+                    merged_rc["claim"] = ctext
+                    per_claim_raw.append(merged_rc)
+                else:
+                    malformed_claims += 1
+                    rejected_details.append(f"Claim '{ctext[:80]}' contains a malformed citation entry.")
+            if not per_claim_raw:
+                uncited_claims += 1
+                continue
+            c_verified, c_rejected = validate_citations(per_claim_raw, assembled)
+            rejected_details.extend(c_rejected)
+            if c_verified:
+                for vc in c_verified:
+                    key = (vc.source_id, vc.claim_text.casefold())
+                    if key not in seen_verified_keys:
+                        seen_verified_keys.add(key)
+                        verified_citations.append(vc)
+                validated_claim_texts.append(ctext)
+            else:
+                rejected_claim_count += 1
+        rejected = rejected_details
     else:
         raw_cits_obj = payload.get("citations")
         raw_citations = [c for c in raw_cits_obj if isinstance(c, dict)] if isinstance(raw_cits_obj, list) else []
+        verified_citations, rejected = validate_citations(raw_citations, assembled)
+        validated_claim_texts = list(dict.fromkeys(vc.claim_text.strip() for vc in verified_citations if vc.claim_text.strip()))
+        rejected_claim_count = len(rejected)
 
-    verified_citations, rejected = validate_citations(raw_citations, assembled)
-
-    answer_text, derived_status = assemble_verified_answer(verified_citations)
-    status = derived_status
-    if verified_citations and rejected:
-        status = EvidenceStatus.PARTIALLY_SUPPORTED.value
-    if verified_citations and conflicts:
+    answer_text, _ = assemble_verified_answer(verified_citations)
+    has_verified_conflicts = bool(conflicts)
+    if not validated_claim_texts or not verified_citations:
+        status = EvidenceStatus.INSUFFICIENT_EVIDENCE.value
+    elif has_verified_conflicts:
         status = EvidenceStatus.CONFLICTING_EVIDENCE.value
+    elif rejected_claim_count > 0 or uncited_claims > 0 or malformed_claims > 0 or rejected:
+        status = EvidenceStatus.PARTIALLY_SUPPORTED.value
+    else:
+        status = EvidenceStatus.SUPPORTED.value
 
     # Provider-supplied conflicting evidence and limitations are not authoritative:
     # they may contain document-derived claims and cannot widen evidence provenance.
     merged_conflicts = list(dict.fromkeys(conflicts))
     limitations: list[str] = []
-    if rejected:
-        limitations.append(f"{len(rejected)} unverified citation(s) were rejected by exact excerpt validation.")
+    if rejected or uncited_claims or malformed_claims:
+        limitations.append(
+            f"{len(rejected)} rejected/unverified item(s) "
+            f"(uncited={uncited_claims}, malformed={malformed_claims}) were excluded from the released answer."
+        )
     if used_fallback:
         limitations.append(f"Fallback provider used: {actual_provider} ({actual_model}).")
 

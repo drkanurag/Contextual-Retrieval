@@ -24,12 +24,16 @@ interface CompareHit {
 
 interface CompareResponse {
   synthetic: boolean;
+  comparison_mode?: string;
+  candidate_pool?: number;
   query: string;
   intent: string;
   providers: Record<string, string>;
-  traditional: { mode: string; stage_latencies_ms: Record<string, number>; results: CompareHit[] };
-  contextual: { mode: string; stage_latencies_ms: Record<string, number>; results: CompareHit[] };
+  traditional: { mode: string; reranked?: boolean; stage_latencies_ms: Record<string, number>; results: CompareHit[] };
+  contextual: { mode: string; reranked?: boolean; stage_latencies_ms: Record<string, number>; results: CompareHit[] };
 }
+
+type ComparisonMode = "pipeline" | "contextual_only" | "contextual_rerank";
 
 type SelectedResult = {
   retrievalMode: "traditional" | "contextual";
@@ -42,6 +46,7 @@ export default function ContextExplorerPage() {
   );
   const [result, setResult] = useState<CompareResponse | null>(null);
   const [selected, setSelected] = useState<SelectedResult | null>(null);
+  const [comparisonMode, setComparisonMode] = useState<ComparisonMode>("pipeline");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -54,12 +59,13 @@ export default function ContextExplorerPage() {
     },
   });
 
-  const runCompare = async (q: string) => {
+  const runCompare = async (q: string, modeOverride?: ComparisonMode) => {
     if (!q.trim()) return;
+    const effMode = modeOverride ?? comparisonMode;
     setLoading(true);
     setError(null);
     try {
-      const r = await fetch("/api/v1/demo/compare", {
+      const r = await fetch(`/api/v1/demo/compare?comparison_mode=${encodeURIComponent(effMode)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: q, top_k: 4 }),
@@ -113,6 +119,32 @@ export default function ContextExplorerPage() {
             {loading ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Search className="h-4 w-4" aria-hidden="true" />}
             Compare Live
           </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="Comparison mode">
+          {(
+            [
+              ["pipeline", "End-to-End Pipeline (Hybrid vs Contextual + Rerank)"],
+              ["contextual_only", "Controlled: Contextualization Only"],
+              ["contextual_rerank", "Controlled: Both Reranked"],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              aria-pressed={comparisonMode === val}
+              onClick={() => {
+                setComparisonMode(val);
+                if (result) runCompare(query, val);
+              }}
+              className={`px-2.5 py-1 rounded-full border transition-colors ${
+                comparisonMode === val
+                  ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)] font-medium"
+                  : "border-[var(--border)] text-[var(--text-secondary)] hover:border-[var(--accent)]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
         {overview?.sample_queries && (
           <div className="flex flex-wrap gap-2">

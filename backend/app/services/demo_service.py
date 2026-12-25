@@ -150,10 +150,21 @@ class PrebuiltDemoService:
             "latest_benchmark": benchmark,
         }
 
-    async def compare(self, query: str, top_k: int = 5) -> dict[str, Any]:
+    async def compare(
+        self,
+        query: str,
+        top_k: int = 5,
+        comparison_mode: str = "pipeline",
+    ) -> dict[str, Any]:
         await self.ensure_initialized()
         bounded_q = query.strip()[:500]
         bounded_k = max(1, min(top_k, 5))
+        candidate_pool = max(bounded_k * 3, 30)
+        eff_mode = (
+            comparison_mode
+            if comparison_mode in {"contextual_only", "contextual_rerank", "pipeline"}
+            else "pipeline"
+        )
         pq = process_query(bounded_q)
 
         trad = await run_hybrid_retrieval(
@@ -162,7 +173,7 @@ class PrebuiltDemoService:
             authorized_doc_ids=self.authorized_docs,
             index_manager=self.index_manager,
             embedding_provider=self.embedder,
-            top_k=bounded_k,
+            top_k=candidate_pool,
             mode="hybrid",
         )
         ctx = await run_hybrid_retrieval(
@@ -171,25 +182,55 @@ class PrebuiltDemoService:
             authorized_doc_ids=self.authorized_docs,
             index_manager=self.index_manager,
             embedding_provider=self.embedder,
-            top_k=max(bounded_k, 8),
+            top_k=candidate_pool,
             mode="contextual_hybrid",
         )
-        rr_inputs = [
-            RerankInput(
-                candidate=c,
-                text=self.chunk_meta[c.chunk_id]["contextualized_text"],
-                title=self.chunk_meta[c.chunk_id]["title"],
-                section=self.chunk_meta[c.chunk_id]["section"],
+
+        trad_rr_ms = 0.0
+        ctx_rr_ms = 0.0
+        if eff_mode == "contextual_rerank":
+            trad_inputs = [
+                RerankInput(
+                    candidate=c,
+                    text=self.chunk_meta[c.chunk_id]["original_text"],
+                    title=self.chunk_meta[c.chunk_id]["title"],
+                    section=self.chunk_meta[c.chunk_id]["section"],
+                )
+                for c in trad.candidates
+            ]
+            trad_ranked, trad_rr_ms, _ = await rerank_candidates(
+                query=bounded_q,
+                inputs=trad_inputs,
+                top_k=bounded_k,
+                reranker=self.reranker,
+                enable_mmr=True,
             )
-            for c in ctx.candidates
-        ]
-        ctx_ranked, rr_ms, _ = await rerank_candidates(
-            query=bounded_q,
-            inputs=rr_inputs,
-            top_k=bounded_k,
-            reranker=self.reranker,
-            enable_mmr=True,
-        )
+            trad_mode_label = "hybrid+rerank"
+        else:
+            trad_ranked = trad.candidates[:bounded_k]
+            trad_mode_label = "hybrid"
+
+        if eff_mode == "contextual_only":
+            ctx_ranked = ctx.candidates[:bounded_k]
+            ctx_mode_label = "contextual_hybrid"
+        else:
+            ctx_inputs = [
+                RerankInput(
+                    candidate=c,
+                    text=self.chunk_meta[c.chunk_id]["contextualized_text"],
+                    title=self.chunk_meta[c.chunk_id]["title"],
+                    section=self.chunk_meta[c.chunk_id]["section"],
+                )
+                for c in ctx.candidates
+            ]
+            ctx_ranked, ctx_rr_ms, _ = await rerank_candidates(
+                query=bounded_q,
+                inputs=ctx_inputs,
+                top_k=bounded_k,
+                reranker=self.reranker,
+                enable_mmr=True,
+            )
+            ctx_mode_label = "contextual_hybrid+rerank"
 
         def _serialize(cands: list[Any]) -> list[dict[str, Any]]:
             return [
@@ -211,6 +252,8 @@ class PrebuiltDemoService:
         return {
             "synthetic": True,
             "prebuilt_index": True,
+            "comparison_mode": eff_mode,
+            "candidate_pool": candidate_pool,
             "query": bounded_q,
             "intent": pq.intent.value,
             "providers": {
@@ -219,13 +262,21 @@ class PrebuiltDemoService:
                 "reranker": self.reranker.model_name,
             },
             "traditional": {
-                "mode": "hybrid",
-                "stage_latencies_ms": trad.stage_latencies_ms,
-                "results": _serialize(trad.candidates),
+                "mode": trad_mode_label,
+                "reranked": eff_mode == "contextual_rerank",
+                "stage_latencies_ms": {
+                    **trad.stage_latencies_ms,
+                    **({"rerank_ms": trad_rr_ms} if trad_rr_ms else {}),
+                },
+                "results": _serialize(trad_ranked),
             },
             "contextual": {
-                "mode": "contextual_hybrid+rerank",
-                "stage_latencies_ms": {**ctx.stage_latencies_ms, "rerank_ms": rr_ms},
+                "mode": ctx_mode_label,
+                "reranked": eff_mode != "contextual_only",
+                "stage_latencies_ms": {
+                    **ctx.stage_latencies_ms,
+                    **({"rerank_ms": ctx_rr_ms} if ctx_rr_ms else {}),
+                },
                 "results": _serialize(ctx_ranked),
             },
         }

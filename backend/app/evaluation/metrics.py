@@ -376,6 +376,9 @@ async def run_ablation_benchmark(
                 "map": round(sum(map_scores) / n_ans, 4),
                 "retrieval_failure_rate": round(failures / n_ans, 4),
                 "abstention_accuracy": round(abstention_correct / abstention_total, 4) if abstention_total else None,
+                "citation_validation_acceptance_rate": (
+                    round(citation_valid_count / citation_total_count, 4) if citation_total_count else None
+                ),
                 "citation_accuracy": round(citation_valid_count / citation_total_count, 4) if citation_total_count else None,
                 "latency_p50_ms": percentile(latencies, 50),
                 "latency_p95_ms": percentile(latencies, 95),
@@ -389,9 +392,16 @@ async def run_ablation_benchmark(
         except Exception:
             return "unknown"
 
+    def _git_dirty() -> bool:
+        try:
+            return bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip())
+        except Exception:
+            return False
+
     return {
         "top_k": top_k,
         "git_commit": _git_sha(),
+        "git_dirty": _git_dirty(),
         "corpus_doc_count": len(corpus),
         "total_chunks_indexed": len(chunk_lookup),
         "index_build_time_ms": index_time_ms,

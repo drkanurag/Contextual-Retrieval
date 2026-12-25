@@ -153,6 +153,15 @@ async def can_view_conversation(user: User, conversation: Conversation) -> bool:
     )
 
 
+async def can_append_to_conversation(user: User, conversation: Conversation) -> bool:
+    """Only the active conversation owner may append new messages (admins have view-only audit access)."""
+    return (
+        user.tenant_id == conversation.tenant_id
+        and conversation.user_id == user.id
+        and bool(user.is_active)
+    )
+
+
 async def can_view_retrieval_trace(user: User, run: RetrievalRun) -> bool:
     return run.tenant_id == user.tenant_id and (run.user_id == user.id or is_admin(user))
 

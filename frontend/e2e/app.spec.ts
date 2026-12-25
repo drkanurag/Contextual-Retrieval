@@ -7,6 +7,12 @@ test.describe("Contextual Retrieval E2E & Accessibility", () => {
     await expect(
       page.getByRole("heading", { name: /Answers that understand the context/i })
     ).toBeVisible();
+    const benchmarkRegion = page.getByRole("region", {
+      name: "Retrieval benchmark comparison results",
+    });
+    await expect(benchmarkRegion).toBeVisible();
+    await benchmarkRegion.focus();
+    await expect(benchmarkRegion).toBeFocused();
     const axe = await new AxeBuilder({ page }).analyze();
     const serious = axe.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
     expect(serious).toEqual([]);

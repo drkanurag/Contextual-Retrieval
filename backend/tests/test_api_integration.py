@@ -359,3 +359,63 @@ async def test_mid_generation_permission_revocation_discards_answer(test_client,
     assert body["citations"] == []
     assert "OMEGA-442" not in body["answer"]
     monkeypatch.undo()
+
+
+@pytest.mark.security
+async def test_admin_cannot_append_to_user_conversation_without_persisting_message(test_client):
+    client, settings = test_client
+    admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
+    analyst_tok = await _login(client, settings.demo_user_email, settings.demo_user_password)
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+    analyst_h = {"Authorization": f"Bearer {analyst_tok}"}
+
+    q1 = await client.post("/api/v1/query", headers=analyst_h, json={"query": "PUMP-104B limits", "top_k": 3})
+    assert q1.status_code == 200
+    conv_id = q1.json()["conversation_id"]
+
+    before = await client.get(f"/api/v1/conversations/{conv_id}", headers=analyst_h)
+    assert before.status_code == 200
+    before_count = len(before.json()["messages"])
+    assert before_count == 2
+
+    # Admin can view for audit, but MUST receive 403 on append and leave message count unchanged!
+    attempt = await client.post(
+        "/api/v1/query",
+        headers=admin_h,
+        json={"query": "Injected admin follow-up", "conversation_id": conv_id, "top_k": 3},
+    )
+    assert attempt.status_code == 403
+
+    after = await client.get(f"/api/v1/conversations/{conv_id}", headers=analyst_h)
+    assert after.status_code == 200
+    assert len(after.json()["messages"]) == before_count
+    assert not any("Injected admin follow-up" in m["content"] for m in after.json()["messages"])
+
+
+async def test_cache_preserves_absence_of_degraded_reranker_fallback(test_client, monkeypatch):
+    client, settings = test_client
+    analyst_tok = await _login(client, settings.demo_user_email, settings.demo_user_password)
+    h = {"Authorization": f"Bearer {analyst_tok}"}
+
+    import app.services.retrieval_service as ret_mod
+
+    calls = 0
+
+    async def _fail_rerank(**kwargs):
+        nonlocal calls
+        calls += 1
+        return [inp.candidate for inp in kwargs["inputs"][: kwargs["top_k"]]], 1.0, True
+
+    orig = ret_mod.rerank_candidates
+    monkeypatch.setattr(ret_mod, "rerank_candidates", _fail_rerank)
+    r1 = await client.post("/api/v1/search", headers=h, json={"query": "PUMP-104B bearing temp", "top_k": 3, "use_reranker": True})
+    assert r1.status_code == 200
+    assert r1.json()["used_reranker_fallback"] is True
+
+    # Recover reranker -> because degraded fallback was NOT cached under normal key, next request runs real reranker!
+    monkeypatch.setattr(ret_mod, "rerank_candidates", orig)
+    r2 = await client.post("/api/v1/search", headers=h, json={"query": "PUMP-104B bearing temp", "top_k": 3, "use_reranker": True})
+    assert r2.status_code == 200
+    assert r2.json()["used_reranker_fallback"] is False
+    assert r2.json()["cache_hit"] is False
+    monkeypatch.undo()

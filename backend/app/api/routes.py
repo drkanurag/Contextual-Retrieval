@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -104,6 +105,7 @@ from app.security.audit import record_audit_event
 from app.security.auth import create_access_token, hash_password, verify_password
 from app.security.authorization import (
     bump_tenant_permission_version,
+    can_append_to_conversation,
     can_cancel_ingestion_job,
     can_delete_document,
     can_manage_document_permissions,
@@ -341,12 +343,15 @@ async def public_demo_overview() -> dict[str, Any]:
 
 
 @api_router.post("/demo/compare", tags=["Public Demo"])
-async def public_demo_compare(payload: SearchRequest) -> dict[str, Any]:
-    """Run live side-by-side comparison against the prebuilt immutable demo index."""
+async def public_demo_compare(
+    payload: SearchRequest,
+    comparison_mode: str = Query(default="pipeline", pattern="^(contextual_only|contextual_rerank|pipeline)$"),
+) -> dict[str, Any]:
+    """Run controlled side-by-side comparison against the prebuilt immutable demo index."""
     cfg = get_settings()
     if not cfg.enable_investor_demo:
         raise UnsupportedFeatureError("Public investor demo is disabled.")
-    return await get_demo_service().compare(payload.query, top_k=payload.top_k)
+    return await get_demo_service().compare(payload.query, top_k=payload.top_k, comparison_mode=comparison_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -1053,6 +1058,7 @@ async def hybrid_search(
         rrf_k=payload.rrf_k,
         document_ids=payload.document_ids,
     )
+    await db.commit()
     return SearchResponse(
         retrieval_run_id=out.retrieval_run_id,
         query=payload.query,
@@ -1071,16 +1077,19 @@ async def hybrid_search(
 
 async def _prepare_conversation(
     db: AsyncSession, user: User, payload: QueryRequest
-) -> tuple[Conversation, list[dict[str, str]], list[str]]:
+) -> tuple[Conversation, list[dict[str, str]], list[str], list[Any]]:
     await set_tenant_context(db, user.tenant_id)
     history_turns: list[dict[str, str]] = []
     history_user_texts: list[str] = []
+    historical_provenance: list[Any] = []
     if payload.conversation_id:
         conv = (
             await db.execute(select(Conversation).where(Conversation.id == payload.conversation_id))
         ).scalar_one_or_none()
         if conv is None or not await can_view_conversation(user, conv):
             raise NotFoundError("Conversation not found.")
+        if not await can_append_to_conversation(user, conv):
+            raise AuthorizationError("Only the conversation owner can append messages.")
         prev_msgs = (
             await db.execute(
                 select(Message).where(Message.conversation_id == conv.id).order_by(desc(Message.created_at)).limit(8)
@@ -1114,6 +1123,14 @@ async def _prepare_conversation(
                 ):
                     continue
                 history_turns.append({"role": "assistant", "content": m.content})
+                historical_provenance.extend(
+                    SimpleNamespace(
+                        document_id=str(c.document_id),
+                        document_version=int(c.document_version),
+                        chunk_id=str(c.chunk_id),
+                    )
+                    for c in msg_cits
+                )
     else:
         conv = Conversation(
             tenant_id=user.tenant_id,
@@ -1124,19 +1141,20 @@ async def _prepare_conversation(
         await db.flush()
     db.add(Message(conversation_id=conv.id, tenant_id=user.tenant_id, role="user", content=payload.query))
     await db.flush()
-    return conv, history_turns, history_user_texts
+    return conv, history_turns, history_user_texts, historical_provenance
 
 
 async def _persist_answer(
     db: AsyncSession,
     user: User,
-    conv: Conversation,
+    conv_id: str,
     payload: QueryRequest,
     ret: Any,
     gen: Any,
     total_ms: float,
     *,
     session_id: str | None = None,
+    historical_provenance: list[Any] | None = None,
 ) -> QueryResponse:
     # Final pre-delivery authorization revalidation (session, user, document ACL, and exact chunk revision).
     await set_tenant_context(db, user.tenant_id)
@@ -1170,7 +1188,7 @@ async def _persist_answer(
     live_conv = (
         await db.execute(
             select(Conversation).where(
-                Conversation.id == conv.id,
+                Conversation.id == conv_id,
                 Conversation.tenant_id == live_user.tenant_id,
                 Conversation.user_id == live_user.id,
             )
@@ -1180,7 +1198,8 @@ async def _persist_answer(
         raise AuthorizationError("Conversation access changed while generating the answer.", code="conversation_changed")
 
     auth_doc_ids = set(await resolve_authorized_document_ids(db, live_user, ready_only=True))
-    provenance_citations = list(gen.citations)
+    hist_deps = list(historical_provenance or [])
+    provenance_citations: list[Any] = [*gen.citations, *hist_deps]
     for src in getattr(ret, "sources", []) or []:
         if getattr(src, "document_id", None):
             provenance_citations.append(src)
@@ -1205,7 +1224,12 @@ async def _persist_answer(
         for src in getattr(ret, "sources", []) or []
         if getattr(src, "document_id", None)
     )
-    if unauthorized_citation or unauthorized_source:
+    unauthorized_history = any(
+        hc.document_id not in auth_doc_ids
+        or (hc.document_id, int(hc.document_version), hc.chunk_id) not in active_revs
+        for hc in hist_deps
+    )
+    if unauthorized_citation or unauthorized_source or unauthorized_history:
         answer_text = (
             "Insufficient evidence: authorization for one or more cited documents changed while "
             "generating this answer. Please retry your query."
@@ -1219,7 +1243,7 @@ async def _persist_answer(
         CITATION_FAILURES_TOTAL.inc(len(gen.rejected_citations))
     stage_ms = {**ret.stage_latencies_ms, "generation_ms": round(max(0.0, total_ms - ret.latency_ms), 3)}
     asst_msg = Message(
-        conversation_id=conv.id,
+        conversation_id=conv_id,
         tenant_id=user.tenant_id,
         role="assistant",
         content=answer_text,
@@ -1269,7 +1293,7 @@ async def _persist_answer(
     await db.commit()
 
     return QueryResponse(
-        conversation_id=conv.id,
+        conversation_id=conv_id,
         message_id=asst_msg.id,
         retrieval_run_id=ret.retrieval_run_id,
         query=payload.query,
@@ -1295,27 +1319,42 @@ async def grounded_query(
     db: AsyncSession = Depends(get_db),
 ) -> QueryResponse:
     t0 = time.perf_counter()
-    conv, history_turns, history_user_texts = await _prepare_conversation(db, user, payload)
-    ret = await execute_retrieval_pipeline(
-        db,
-        user=user,
-        query=payload.query,
-        top_k=payload.top_k,
-        mode=payload.mode,
-        use_reranker=payload.use_reranker,
-        document_ids=payload.document_ids,
-        conversation_history=history_user_texts,
-    )
-    gen = await generate_grounded_answer(
-        query=ret.processed_query.effective_query,
-        intent=ret.processed_query.intent,
-        sources=ret.sources,
-        conversation_history=history_turns,
-    )
-    total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    return await _persist_answer(
-        db, user, conv, payload, ret, gen, total_ms, session_id=getattr(request.state, "session_id", None)
-    )
+    try:
+        conv, history_turns, history_user_texts, hist_prov = await _prepare_conversation(db, user, payload)
+        ret = await execute_retrieval_pipeline(
+            db,
+            user=user,
+            query=payload.query,
+            top_k=payload.top_k,
+            mode=payload.mode,
+            use_reranker=payload.use_reranker,
+            document_ids=payload.document_ids,
+            conversation_history=history_user_texts,
+        )
+        # Release database write transaction before long-running external LLM generation.
+        conv_id = conv.id
+        await db.commit()
+        gen = await generate_grounded_answer(
+            query=ret.processed_query.effective_query,
+            intent=ret.processed_query.intent,
+            sources=ret.sources,
+            conversation_history=history_turns,
+        )
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return await _persist_answer(
+            db,
+            user,
+            conv_id,
+            payload,
+            ret,
+            gen,
+            total_ms,
+            session_id=getattr(request.state, "session_id", None),
+            historical_provenance=hist_prov,
+        )
+    except Exception:
+        await db.rollback()
+        raise
 
 
 @api_router.post("/query/stream", tags=["Retrieval"])
@@ -1331,7 +1370,7 @@ async def grounded_query_stream(
         t0 = time.perf_counter()
         try:
             yield _sse_event("stage", {"stage": "understanding_query", "label": "Understanding query"})
-            conv, history_turns, history_user_texts = await _prepare_conversation(db, user, payload)
+            conv, history_turns, history_user_texts, hist_prov = await _prepare_conversation(db, user, payload)
 
             yield _sse_event("stage", {"stage": "retrieving", "label": "Finding authorized evidence"})
             ret = await execute_retrieval_pipeline(
@@ -1345,10 +1384,12 @@ async def grounded_query_stream(
                 conversation_history=history_user_texts,
             )
 
+            conv_id = conv.id
+            await db.commit()
             yield _sse_event(
                 "meta",
                 {
-                    "conversation_id": conv.id,
+                    "conversation_id": conv_id,
                     "intent": ret.processed_query.intent.value,
                     "authorized_documents": ret.total_authorized_documents,
                     "candidate_count": len(ret.sources),
@@ -1365,7 +1406,15 @@ async def grounded_query_stream(
             yield _sse_event("stage", {"stage": "validating_citations", "label": "Validating verbatim citations"})
             total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             result = await _persist_answer(
-                db, user, conv, payload, ret, gen, total_ms, session_id=getattr(request.state, "session_id", None)
+                db,
+                user,
+                conv_id,
+                payload,
+                ret,
+                gen,
+                total_ms,
+                session_id=getattr(request.state, "session_id", None),
+                historical_provenance=hist_prov,
             )
             yield _sse_event("final", {"payload": result.model_dump()})
         except AuthenticationError:
