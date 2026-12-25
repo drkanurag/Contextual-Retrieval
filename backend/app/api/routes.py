@@ -250,18 +250,19 @@ async def health_live() -> dict[str, str]:
 async def health_ready(response: Response) -> dict[str, Any]:
     cfg = get_settings()
     db_ok, db_msg = await check_db_health()
-    emb_ok, emb_msg = True, f"{cfg.embedding_provider}:{cfg.embedding_model_name}"
-    llm_ok, llm_msg = True, f"{cfg.llm_provider}:{cfg.llm_model_name}"
+    emb_ok, emb_msg = True, "ok"
+    llm_ok, llm_msg = True, "ok"
     try:
         get_embedding_provider(cfg)
     except Exception as exc:
-        emb_ok, emb_msg = False, str(exc)
+        _routes_logger.error("Readiness check failed for embedding provider: %s", exc)
+        emb_ok, emb_msg = False, "unavailable"
     try:
         get_llm_provider(cfg)
     except Exception as exc:
-        llm_ok, llm_msg = False, str(exc)
+        _routes_logger.error("Readiness check failed for generation provider: %s", exc)
+        llm_ok, llm_msg = False, "unavailable"
 
-    idx_stats = get_index_manager().stats()
     ready = db_ok and emb_ok and llm_ok
     if not ready:
         response.status_code = 503
@@ -270,7 +271,6 @@ async def health_ready(response: Response) -> dict[str, Any]:
         "database": {"ok": db_ok, "detail": db_msg},
         "embedding_provider": {"ok": emb_ok, "detail": emb_msg},
         "generation_provider": {"ok": llm_ok, "detail": llm_msg},
-        "indexes": idx_stats,
         "optional_features": {
             "knowledge_graph": cfg.feature_knowledge_graph,
             "structured_sql_retrieval": cfg.feature_structured_sql_retrieval,
@@ -1571,7 +1571,21 @@ async def admin_overview(
 
 
 @api_router.post("/admin/cache/clear", tags=["Admin"])
-async def admin_clear_cache(admin: User = Depends(require_admin)) -> dict[str, Any]:
+async def admin_clear_cache(
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     settings = get_settings()
+    await set_tenant_context(db, admin.tenant_id)
     cleared = get_cache(settings.cache_backend, settings.redis_url, settings.cache_default_ttl_seconds).invalidate_tenant(admin.tenant_id)
+    await record_audit_event(
+        db,
+        tenant_id=admin.tenant_id,
+        actor_user_id=admin.id,
+        action="admin.cache.clear",
+        resource_type="cache",
+        resource_id=admin.tenant_id,
+        details={"cleared_entries": cleared},
+    )
+    await db.commit()
     return {"cleared_entries": cleared}

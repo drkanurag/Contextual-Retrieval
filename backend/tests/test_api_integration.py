@@ -67,9 +67,10 @@ async def test_health_auth_public_demo_and_registration_disabled(test_client):
     r_ready = await client.get("/health/ready")
     assert r_ready.status_code == 200
     body = r_ready.json()
-    assert body["database"]["ok"] is True
-    assert body["embedding_provider"]["ok"] is True
-    assert body["generation_provider"]["ok"] is True
+    assert body["database"] == {"ok": True, "detail": "ok"}
+    assert body["embedding_provider"] == {"ok": True, "detail": "ok"}
+    assert body["generation_provider"] == {"ok": True, "detail": "ok"}
+    assert "indexes" not in body
 
     # Public investor demo works without login and labels synthetic data
     demo = await client.get("/api/v1/demo/overview")
@@ -230,3 +231,32 @@ async def test_cross_tenant_isolation_and_feedback_auth(test_client):
         json={"message_id": msg_id, "rating": -1, "comment": "spoof"},
     )
     assert fb.status_code == 403
+
+
+@pytest.mark.security
+async def test_health_ready_sanitizes_errors_and_admin_cache_clear_is_audited(test_client, monkeypatch):
+    client, settings = test_client
+    import app.api.routes as routes_mod
+
+    def _boom(_cfg):
+        raise RuntimeError("secret-provider-endpoint-token-leak")
+
+    monkeypatch.setattr(routes_mod, "get_embedding_provider", _boom)
+    r_degraded = await client.get("/health/ready")
+    assert r_degraded.status_code == 503
+    body = r_degraded.json()
+    assert body["status"] == "degraded"
+    assert body["embedding_provider"] == {"ok": False, "detail": "unavailable"}
+    assert "secret-provider-endpoint-token-leak" not in r_degraded.text
+    assert "indexes" not in body
+
+    monkeypatch.undo()
+
+    admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+    clr = await client.post("/api/v1/admin/cache/clear", headers=admin_h)
+    assert clr.status_code == 200
+    overview = await client.get("/api/v1/admin/overview", headers=admin_h)
+    assert overview.status_code == 200
+    actions = [entry["action"] for entry in overview.json()["audit_logs"]]
+    assert "admin.cache.clear" in actions

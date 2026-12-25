@@ -127,8 +127,8 @@ async def check_db_health() -> tuple[bool, str]:
         async with factory() as session:
             await session.execute(text("SELECT 1"))
         return True, "ok"
-    except Exception as exc:
-        return False, str(exc)
+    except Exception:
+        return False, "unavailable"
 
 
 async def dispose_engine() -> None:

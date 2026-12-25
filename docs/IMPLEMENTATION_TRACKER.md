@@ -16,8 +16,8 @@ Status labels:
 | Auth | HttpOnly cookie + Bearer JWT, registration flag, logout | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` |
 | Authz | Central policy (`can_read/write/delete/manage`, job cancel, feedback, duplicate non-disclosure) | `IMPLEMENTED_AND_VERIFIED` | Regression-tested in `test_api_integration.py` |
 | Authz | Historical conversation citation re-auth & content redaction | `IMPLEMENTED_AND_VERIFIED` | Tested: revoked source redacts answer text + strips citations |
-| DB | Alembic revision `0001_initial_schema` upgrade & downgrade | `IMPLEMENTED_AND_VERIFIED` | Tested locally on SQLite (`alembic upgrade head` & `downgrade base`) |
-| DB | PostgreSQL `pgvector` HNSW + FORCE RLS + `set_tenant_context()` | `IMPLEMENTED_NOT_VERIFIED` | SQL/migration/session context implemented; live Postgres test requires Docker daemon or CI Postgres service |
+| DB | Alembic revisions `0001_initial_schema` & `0002_production_integrity` | `IMPLEMENTED_NOT_VERIFIED` | `0001` upgrade/downgrade verified on SQLite; `0002` + `pgvector` HNSW + FORCE RLS + `TenantSession` require live Postgres |
+| DB | PostgreSQL `pgvector` HNSW + FORCE RLS + `TenantSession` auto-context | `IMPLEMENTED_NOT_VERIFIED` | `pgvector_store.py`, `lexical_store.py`, and `after_begin` RLS hook implemented; live Postgres test requires Docker daemon or CI Postgres service |
 | Retrieval | Explicit 6-mode routing (standard ≠ contextual index) | `IMPLEMENTED_AND_VERIFIED` | Regression-tested with deliberately disjoint tokens (`apple` vs `banana`) |
 | Retrieval | Weighted RRF, invalid weight rejection, min similarity threshold | `IMPLEMENTED_AND_VERIFIED` | Unit-tested in `test_core_unit.py` |
 | Citations | Exact normalized substring excerpt validation (no fake fallback) | `IMPLEMENTED_AND_VERIFIED` | Unit-tested in `test_core_unit.py` |
@@ -32,8 +32,14 @@ Status labels:
 | KG | Active-revision-scoped KG edges & stale-version cleanup | `IMPLEMENTED_AND_VERIFIED` | Schema + query join updated; note: KG is explorer-only, not yet injected into LLM prompt reasoning |
 | Frontend | Public landing `/`, isolated demo `/explorer`, `/workspace`, upgraded 3-panel `/chat`, adaptive `/pipeline` | `IMPLEMENTED_AND_VERIFIED` | `tsc --noEmit`, Vitest (4/4), and `next build` verified |
 | Frontend | Same-origin `/api/v1` proxy rewrite + session validation + stale-request cancellation | `IMPLEMENTED_AND_VERIFIED` | Implemented in `next.config.mjs`, `api.ts`, `Providers.tsx`, `chat/page.tsx` |
-| Monitoring | Bounded FastAPI route-template Prometheus labels + comprehensive `/health/ready` | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` |
+| Auth | HttpOnly cookie + CSRF double-submit (`csrf_token` / `X-CSRF-Token`) + Bearer JWT | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` (403 on missing CSRF token) |
+| Monitoring | Bounded FastAPI route-template Prometheus labels + sanitized `/health/ready` | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` (no raw exceptions or public `indexes` leak) |
+| Admin Audit | Audit trail for `admin.cache.clear` | `IMPLEMENTED_AND_VERIFIED` | Tested in `test_api_integration.py` |
+| Frontend | Security headers (`nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`, `X-Robots-Tag`), `poweredByHeader: false` | `IMPLEMENTED_AND_VERIFIED` | Configured in `frontend/next.config.mjs` |
+| Frontend | App Router error/loading boundaries + SEO (`error.tsx`, `global-error.tsx`, `not-found.tsx`, `loading.tsx`, `robots.ts`, `sitemap.ts`) | `IMPLEMENTED_AND_VERIFIED` | Verified via `tsc --noEmit` and `next build` |
+| Demo | Immutable prebuilt demo singleton (`demo_service.py`) | `IMPLEMENTED_AND_VERIFIED` | No per-request index rebuild; synthetic labeling asserted in `test_api_integration.py` |
 | DR | Transactionally consistent SQLite online backup API + integrity check | `IMPLEMENTED_AND_VERIFIED` | Implemented in `scripts/backup_and_restore.py` |
-| Infra | `docker-compose.yml` local/production profiles & `Dockerfile.frontend` (`RUN npm ci`) | `IMPLEMENTED_NOT_VERIFIED` | `docker compose config` validated; Docker Desktop daemon is offline on this host |
+| Infra | `docker-compose.yml` + `docker-compose.production.yml` + `Dockerfile.frontend` (`RUN npm ci`) | `IMPLEMENTED_NOT_VERIFIED` | `docker compose config` validated; Docker Desktop daemon is offline on this host |
 | Testing | Backend `mypy` local execution | `BLOCKED` | Windows App Control policy blocks compiled `mypy` DLL locally; configured in GitHub Actions Linux CI |
-| Testing | Playwright E2E browser suite, k6/Locust load tests, Tesseract/Docling OCR | `PLANNED` | Not yet implemented |
+| Testing | Playwright E2E spec (`frontend/e2e/app.spec.ts`) & Locust load test (`research/benchmarks/locustfile.py`) | `IMPLEMENTED_NOT_VERIFIED` | Files committed; not executed locally or in CI (`@playwright/test` and `locust` not installed in default runtime) |
+| OCR | Tesseract/Docling OCR for scanned PDFs/images | `DISABLED` | Feature flag off by default (`FEATURE_MULTIMODAL_OCR=false`) |

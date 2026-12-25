@@ -8,7 +8,8 @@ import { API_BASE, apiFetch } from "@/lib/api";
 interface ReadyPayload {
   status: string;
   database: { ok: boolean; detail: string };
-  indexes: Record<string, number>;
+  embedding_provider?: { ok: boolean; detail: string };
+  generation_provider?: { ok: boolean; detail: string };
 }
 
 export default function MonitoringPage() {
@@ -82,13 +83,20 @@ export default function MonitoringPage() {
 
       <section className="card p-5 space-y-3">
         <h2 className="text-sm font-semibold">Live Index Inventory</h2>
+        <p className="text-xs text-[var(--text-muted)]">
+          Authenticated tenant-scoped inventory sourced from <code>/dashboard/summary</code>.
+        </p>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-          {Object.entries(ready?.indexes || {}).map(([k, v]) => (
-            <div key={k} className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]">
-              <p className="text-[var(--text-muted)]">{k}</p>
-              <p className="text-xl font-semibold font-mono tabular-nums mt-1">{v}</p>
-            </div>
-          ))}
+          {Object.entries(summary?.indexes || {}).length > 0 ? (
+            Object.entries(summary?.indexes || {}).map(([k, v]) => (
+              <div key={k} className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]">
+                <p className="text-[var(--text-muted)]">{k}</p>
+                <p className="text-xl font-semibold font-mono tabular-nums mt-1">{v}</p>
+              </div>
+            ))
+          ) : (
+            <p className="col-span-full text-[var(--text-muted)]">Sign in to view tenant index inventory.</p>
+          )}
         </div>
       </section>
     </div>
