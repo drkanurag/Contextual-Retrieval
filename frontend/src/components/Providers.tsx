@@ -80,10 +80,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    try {
-      await apiFetch("/auth/logout", { method: "POST" });
-    } catch {
-      // Clear client state regardless
+    const res = await apiFetch<{ logged_out: boolean }>("/auth/logout", { method: "POST" });
+    if (!res?.logged_out) {
+      throw new Error("Server-side session revocation could not be confirmed. Please retry.");
     }
     clearSessionState();
   }, [clearSessionState]);

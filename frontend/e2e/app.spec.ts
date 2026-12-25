@@ -14,11 +14,33 @@ test.describe("Contextual Retrieval E2E & Accessibility", () => {
     await expect(page).toHaveURL(/\/explorer/);
   });
 
-  test("public context explorer runs live backend comparison", async ({ page }) => {
+  test("public context explorer runs live backend comparison and tracks selection per mode", async ({ page }) => {
     await page.goto("/explorer");
+    const responsePromise = page.waitForResponse(
+      (r) => r.url().includes("/api/v1/demo/compare") && r.request().method() === "POST"
+    );
     await page.getByRole("button", { name: /Compare Live/i }).click();
-    await expect(page.getByText(/Why this result\?/i)).toBeVisible();
-    await expect(page.getByText(/Traditional Hybrid/i)).toBeVisible();
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+
+    await expect(
+      page.getByRole("heading", { name: "Traditional Hybrid", exact: true })
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Contextual Hybrid + Rerank", exact: true })
+    ).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Why this result?", exact: true })).toBeVisible();
+
+    const tradRegion = page.getByRole("region", { name: "Traditional Hybrid results" });
+    const tradCards = tradRegion.getByRole("button");
+    expect(await tradCards.count()).toBeGreaterThan(0);
+    await tradCards.first().click();
+    await expect(tradCards.first()).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText(/Traditional Hybrid · Rank #1/i)).toBeVisible();
+
+    const axe = await new AxeBuilder({ page }).analyze();
+    const serious = axe.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
+    expect(serious).toEqual([]);
   });
 
   test("unauthenticated access to workspace redirects to login", async ({ page }) => {

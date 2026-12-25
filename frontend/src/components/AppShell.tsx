@@ -46,6 +46,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { user, ready, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
 
   const isPublic = PUBLIC_PATHS.has(pathname);
 
@@ -177,8 +178,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </button>
             <button
               onClick={async () => {
-                await logout();
-                router.push("/login");
+                setLogoutError(null);
+                try {
+                  await logout();
+                  router.push("/login");
+                } catch (err) {
+                  setLogoutError(
+                    err instanceof Error ? err.message : "Sign out failed; please retry."
+                  );
+                }
               }}
               aria-label="Sign out"
               className="btn-secondary flex items-center justify-center gap-1.5 text-xs py-1.5 px-3"
@@ -186,6 +194,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <LogOut className="h-3.5 w-3.5" />
             </button>
           </div>
+          {logoutError && (
+            <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-400 px-1">
+              {logoutError}
+            </p>
+          )}
         </div>
       </aside>
 

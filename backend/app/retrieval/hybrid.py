@@ -89,7 +89,7 @@ async def run_hybrid_retrieval(
     tenant_id: str,
     authorized_doc_ids: set[str],
     index_manager: IndexManager,
-    embedding_provider: EmbeddingProvider,
+    embedding_provider: EmbeddingProvider | None = None,
     top_k: int = 20,
     dense_weight: float = 0.55,
     bm25_weight: float = 0.45,
@@ -113,6 +113,9 @@ async def run_hybrid_retrieval(
     use_dense = mode in ("dense", "hybrid", "contextual_dense", "contextual_hybrid")
     use_bm25 = mode in ("bm25", "hybrid", "contextual_bm25", "contextual_hybrid")
     ctx_flag = mode.startswith("contextual_")
+
+    if use_dense and embedding_provider is None:
+        raise ValueError(f"Embedding provider is required for retrieval mode {mode!r}.")
 
     active_dw = dense_weight if use_dense else 0.0
     active_bw = bm25_weight if use_bm25 else 0.0
@@ -147,6 +150,7 @@ async def run_hybrid_retrieval(
     bm25_idx = index_manager.bm25_contextual if ctx_flag else index_manager.bm25_standard
 
     async def _dense_branch():
+        assert embedding_provider is not None
         t0 = time.perf_counter()
         q_vec = await asyncio.to_thread(embedding_provider.embed_query, processed_query.effective_query)
         hits = await asyncio.to_thread(

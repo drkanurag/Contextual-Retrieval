@@ -31,12 +31,17 @@ interface CompareResponse {
   contextual: { mode: string; stage_latencies_ms: Record<string, number>; results: CompareHit[] };
 }
 
+type SelectedResult = {
+  retrievalMode: "traditional" | "contextual";
+  result: CompareHit;
+};
+
 export default function ContextExplorerPage() {
   const [query, setQuery] = useState(
     "How much cash and short-term equivalents did Apex Robotics hold at Q3 2026 quarter end?"
   );
   const [result, setResult] = useState<CompareResponse | null>(null);
-  const [selected, setSelected] = useState<CompareHit | null>(null);
+  const [selected, setSelected] = useState<SelectedResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -62,7 +67,13 @@ export default function ContextExplorerPage() {
       if (!r.ok) throw new Error(`Comparison request failed (${r.status})`);
       const data = (await r.json()) as CompareResponse;
       setResult(data);
-      setSelected(data.contextual.results[0] || data.traditional.results[0] || null);
+      if (data.contextual.results[0]) {
+        setSelected({ retrievalMode: "contextual", result: data.contextual.results[0] });
+      } else if (data.traditional.results[0]) {
+        setSelected({ retrievalMode: "traditional", result: data.traditional.results[0] });
+      } else {
+        setSelected(null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to run comparison.");
     } finally {
@@ -73,8 +84,8 @@ export default function ContextExplorerPage() {
   return (
     <div className="space-y-6">
       <div className="space-y-2">
-        <div className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20">
-          <Compass className="h-3.5 w-3.5" /> Isolated Public Demo · Synthetic Reference Corpus
+        <div className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 border border-cyan-500/20">
+          <Compass className="h-3.5 w-3.5" aria-hidden="true" /> Isolated Public Demo · Synthetic Reference Corpus
         </div>
         <h1 className="text-2xl md:text-3xl font-semibold tracking-tight">Contextual Retrieval Explorer</h1>
         <p className="text-sm text-[var(--text-muted)] max-w-3xl">
@@ -99,7 +110,7 @@ export default function ContextExplorerPage() {
             placeholder="Ask a question to compare Traditional vs Contextual Retrieval…"
           />
           <button type="submit" disabled={loading} className="btn-primary inline-flex items-center justify-center gap-2">
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Search className="h-4 w-4" aria-hidden="true" />}
             Compare Live
           </button>
         </div>
@@ -123,7 +134,7 @@ export default function ContextExplorerPage() {
       </form>
 
       {error && (
-        <div role="alert" className="card p-4 text-sm text-rose-600 border-rose-500/30">
+        <div role="alert" className="card p-4 text-sm text-rose-600 dark:text-rose-400 border-rose-500/30">
           {error}
         </div>
       )}
@@ -131,75 +142,93 @@ export default function ContextExplorerPage() {
       {result && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Traditional */}
-          <section className="lg:col-span-4 space-y-3">
+          <section aria-label="Traditional Hybrid results" className="lg:col-span-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold">Traditional Hybrid</h2>
               <span className="text-[11px] font-mono text-[var(--text-muted)]">standard index</span>
             </div>
-            {result.traditional.results.map((h) => (
-              <button
-                key={`t-${h.chunk_id}`}
-                onClick={() => setSelected(h)}
-                className={`w-full text-left card interactive-card p-4 space-y-2 ${
-                  selected?.chunk_id === h.chunk_id ? "border-[var(--accent)]" : ""
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold">#{h.final_rank} · {h.title}</span>
-                  <span className="font-mono text-[11px] text-[var(--text-muted)]">RRF {h.rrf_score.toFixed(4)}</span>
-                </div>
-                <p className="text-xs text-[var(--text-secondary)] line-clamp-3">{h.original_text}</p>
-              </button>
-            ))}
+            {result.traditional.results.map((h) => {
+              const isSelected =
+                selected?.retrievalMode === "traditional" && selected.result.chunk_id === h.chunk_id;
+              return (
+                <button
+                  key={`t-${h.chunk_id}`}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setSelected({ retrievalMode: "traditional", result: h })}
+                  className={`w-full text-left card interactive-card p-4 space-y-2 ${
+                    isSelected ? "border-[var(--accent)] ring-1 ring-[var(--accent)]" : ""
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="font-semibold">#{h.final_rank} · {h.title}</span>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0">RRF {h.rrf_score.toFixed(4)}</span>
+                  </div>
+                  <p className="text-xs text-[var(--text-secondary)] line-clamp-3">{h.original_text}</p>
+                </button>
+              );
+            })}
           </section>
 
           {/* Contextual */}
-          <section className="lg:col-span-4 space-y-3">
+          <section aria-label="Contextual Hybrid + Rerank results" className="lg:col-span-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
-                <Sparkles className="h-3.5 w-3.5 text-[var(--cyan)]" /> Contextual Hybrid + Rerank
+                <Sparkles className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" /> Contextual Hybrid + Rerank
               </h2>
               <span className="text-[11px] font-mono text-[var(--text-muted)]">contextual index</span>
             </div>
-            {result.contextual.results.map((h) => (
-              <button
-                key={`c-${h.chunk_id}`}
-                onClick={() => setSelected(h)}
-                className={`w-full text-left card interactive-card p-4 space-y-2 ${
-                  selected?.chunk_id === h.chunk_id ? "border-[var(--accent)]" : ""
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold">#{h.final_rank} · {h.title}</span>
-                  <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
-                    {h.rerank_score !== null ? `RR ${h.rerank_score.toFixed(3)}` : `RRF ${h.rrf_score.toFixed(4)}`}
-                  </span>
-                </div>
-                <p className="text-xs text-[var(--text-secondary)] line-clamp-3">{h.original_text}</p>
-              </button>
-            ))}
+            {result.contextual.results.map((h) => {
+              const isSelected =
+                selected?.retrievalMode === "contextual" && selected.result.chunk_id === h.chunk_id;
+              return (
+                <button
+                  key={`c-${h.chunk_id}`}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setSelected({ retrievalMode: "contextual", result: h })}
+                  className={`w-full text-left card interactive-card p-4 space-y-2 ${
+                    isSelected ? "border-[var(--accent)] ring-1 ring-[var(--accent)]" : ""
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="font-semibold">#{h.final_rank} · {h.title}</span>
+                    <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300 shrink-0">
+                      {h.rerank_score !== null ? `RR ${h.rerank_score.toFixed(3)}` : `RRF ${h.rrf_score.toFixed(4)}`}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[var(--text-secondary)] line-clamp-3">{h.original_text}</p>
+                </button>
+              );
+            })}
           </section>
 
           {/* Why this result? */}
-          <aside className="lg:col-span-4 card p-5 space-y-4 h-fit lg:sticky lg:top-20">
+          <aside className="lg:col-span-4 card p-5 space-y-4 h-fit lg:sticky lg:top-20" aria-live="polite">
             <h2 className="text-sm font-semibold">Why this result?</h2>
             {!selected ? (
               <p className="text-xs text-[var(--text-muted)]">Select any candidate card to inspect scoring signals and contextual enrichment.</p>
             ) : (
               <div className="space-y-3 text-xs">
                 <div>
-                  <p className="font-semibold text-sm">{selected.title}</p>
-                  <p className="text-[var(--text-muted)]">{selected.section} · Page {selected.page_number}</p>
+                  <span className="inline-block mb-1.5 text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-[var(--surface-subtle)] border border-[var(--border)] text-[var(--text-secondary)]">
+                    {selected.retrievalMode === "contextual"
+                      ? "Contextual Hybrid + Rerank"
+                      : "Traditional Hybrid"}{" "}
+                    · Rank #{selected.result.final_rank}
+                  </span>
+                  <p className="font-semibold text-sm">{selected.result.title}</p>
+                  <p className="text-[var(--text-muted)]">{selected.result.section} · Page {selected.result.page_number}</p>
                 </div>
                 <div className="grid grid-cols-2 gap-2 font-mono tabular-nums">
-                  <div className="p-2 rounded bg-[var(--surface-subtle)]">Dense: {selected.dense_score !== null ? `${selected.dense_score.toFixed(3)} (#${selected.dense_rank})` : "—"}</div>
-                  <div className="p-2 rounded bg-[var(--surface-subtle)]">BM25: {selected.bm25_score !== null ? `${selected.bm25_score.toFixed(2)} (#${selected.bm25_rank})` : "—"}</div>
-                  <div className="p-2 rounded bg-[var(--surface-subtle)]">RRF: {selected.rrf_score.toFixed(5)}</div>
-                  <div className="p-2 rounded bg-[var(--surface-subtle)]">Rerank: {selected.rerank_score !== null ? selected.rerank_score.toFixed(3) : "—"}</div>
+                  <div className="p-2 rounded bg-[var(--surface-subtle)]">Dense: {selected.result.dense_score !== null ? `${selected.result.dense_score.toFixed(3)} (#${selected.result.dense_rank})` : "—"}</div>
+                  <div className="p-2 rounded bg-[var(--surface-subtle)]">BM25: {selected.result.bm25_score !== null ? `${selected.result.bm25_score.toFixed(2)} (#${selected.result.bm25_rank})` : "—"}</div>
+                  <div className="p-2 rounded bg-[var(--surface-subtle)]">RRF: {selected.result.rrf_score.toFixed(5)}</div>
+                  <div className="p-2 rounded bg-[var(--surface-subtle)]">Rerank: {selected.result.rerank_score !== null ? selected.result.rerank_score.toFixed(3) : "—"}</div>
                 </div>
-                {selected.matched_terms.length > 0 && (
+                {selected.result.matched_terms.length > 0 && (
                   <div className="flex flex-wrap gap-1">
-                    {selected.matched_terms.map((t) => (
+                    {selected.result.matched_terms.map((t) => (
                       <span key={t} className="px-2 py-0.5 rounded bg-[var(--accent)]/10 text-[var(--accent)] font-mono text-[10px]">
                         {t}
                       </span>
@@ -208,11 +237,11 @@ export default function ContextExplorerPage() {
                 )}
                 <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 space-y-1">
                   <p className="font-semibold text-emerald-800 dark:text-emerald-300">Generated Context (indexing aid)</p>
-                  <p className="leading-relaxed">{selected.generated_context}</p>
+                  <p className="leading-relaxed">{selected.result.generated_context}</p>
                 </div>
                 <div className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)] space-y-1">
                   <p className="font-semibold">Original Passage (verifiable evidence)</p>
-                  <p className="leading-relaxed whitespace-pre-wrap">{selected.original_text}</p>
+                  <p className="leading-relaxed whitespace-pre-wrap">{selected.result.original_text}</p>
                 </div>
               </div>
             )}

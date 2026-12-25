@@ -38,6 +38,7 @@ class VerifiedCitation:
     claim_supported: bool
     claim_support_score: float
     verified: bool
+    claim_text: str = ""
 
 
 _NEGATION_RE = re.compile(r"\b(?:not|never|no|none|prohibited|cannot|shall not|must not|disabled)\b", re.IGNORECASE)
@@ -150,6 +151,7 @@ def validate_citations(
                 claim_supported=supported,
                 claim_support_score=support_score,
                 verified=True,
+                claim_text=claim_text,
             )
         )
 

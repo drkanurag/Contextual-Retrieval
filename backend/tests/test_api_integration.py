@@ -314,3 +314,48 @@ async def test_logout_requires_csrf_for_cookies_and_fails_closed_on_db_error(tes
     assert err_res.status_code == 503
     assert err_res.json() == {"logged_out": False}
     monkeypatch.undo()
+
+
+@pytest.mark.security
+async def test_mid_generation_permission_revocation_discards_answer(test_client, monkeypatch):
+    client, settings = test_client
+    admin_tok = await _login(client, settings.demo_admin_email, settings.demo_admin_password)
+    analyst_tok = await _login(client, settings.demo_user_email, settings.demo_user_password)
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+    analyst_h = {"Authorization": f"Bearer {analyst_tok}"}
+
+    up = await client.post(
+        "/api/v1/documents/upload",
+        headers=admin_h,
+        files={"file": ("midgen.md", b"# MidGen\n\nSecret code OMEGA-442 permits shutdown.\n", "text/markdown")},
+        data={"title": "MidGen Secret", "visibility": "tenant", "sync": "true"},
+    )
+    assert up.status_code == 202
+    doc_id = up.json()["document"]["id"]
+
+    import app.api.routes as routes_mod
+    from app.generation.engine import generate_grounded_answer as real_gen
+
+    async def _gen_then_revoke(**kwargs):
+        out = await real_gen(**kwargs)
+        # Simulate permission revocation happening while external LLM was generating
+        rev = await client.put(
+            f"/api/v1/documents/{doc_id}/permissions",
+            headers=admin_h,
+            json={"visibility": "private", "grants": []},
+        )
+        assert rev.status_code == 200
+        return out
+
+    monkeypatch.setattr(routes_mod, "generate_grounded_answer", _gen_then_revoke)
+    q = await client.post(
+        "/api/v1/query",
+        headers=analyst_h,
+        json={"query": "What does OMEGA-442 permit?", "top_k": 5},
+    )
+    assert q.status_code == 200
+    body = q.json()
+    assert body["evidence_status"] == "INSUFFICIENT_EVIDENCE"
+    assert body["citations"] == []
+    assert "OMEGA-442" not in body["answer"]
+    monkeypatch.undo()

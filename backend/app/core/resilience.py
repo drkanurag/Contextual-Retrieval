@@ -1,4 +1,4 @@
-"""Lightweight circuit breaker for external AI provider calls."""
+"""Lightweight thread-safe circuit breaker with owned half-open trial reservations."""
 
 from __future__ import annotations
 
@@ -19,42 +19,51 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._failures = 0
         self._opened_at: float | None = None
-        self._half_open_trials = 0
         self._half_open_limit = 1
+        self._next_token = 1
+        self._active_trials: set[int] = set()
 
-    def before_call(self) -> None:
+    def before_call(self) -> int | None:
+        """Authorize a provider call; returns an owned reservation token when half-open."""
         with self._lock:
             if self._opened_at is None:
-                return
+                return None
             if (time.monotonic() - self._opened_at) >= self.recovery_timeout_seconds:
-                if self._half_open_trials >= self._half_open_limit:
+                if len(self._active_trials) >= self._half_open_limit:
                     raise CircuitOpenError("Provider circuit breaker is half-open; trial limit reached.")
-                self._half_open_trials += 1
-                return
+                token = self._next_token
+                self._next_token += 1
+                self._active_trials.add(token)
+                return token
             raise CircuitOpenError("Provider circuit breaker is open; retry after cooldown.")
 
-    def record_success(self) -> None:
+    def record_success(self, token: int | None = None) -> None:
         with self._lock:
+            if token is not None:
+                self._active_trials.discard(token)
             self._failures = 0
             self._opened_at = None
-            self._half_open_trials = 0
+            self._active_trials.clear()
 
-    def record_failure(self) -> None:
+    def record_failure(self, token: int | None = None) -> None:
         with self._lock:
+            if token is not None:
+                self._active_trials.discard(token)
             self._failures += 1
             if self._opened_at is not None:
-                # Half-open trial failed: re-open and reset trial counter so recovery can retry.
+                # Half-open trial failed: re-open and clear trial slots so recovery can retry.
                 self._opened_at = time.monotonic()
-                self._half_open_trials = 0
+                self._active_trials.clear()
             elif self._failures >= self.failure_threshold:
                 self._opened_at = time.monotonic()
-                self._half_open_trials = 0
+                self._active_trials.clear()
 
-    def release_half_open(self) -> None:
-        """Release a half-open trial slot when a request is cancelled before completion."""
+    def release_half_open(self, token: int | None = None) -> None:
+        """Release ONLY the caller's owned half-open reservation on cancellation."""
         with self._lock:
-            if self._opened_at is not None and self._half_open_trials > 0:
-                self._half_open_trials -= 1
+            if token is None:
+                return
+            self._active_trials.discard(token)
 
     @property
     def state(self) -> str:

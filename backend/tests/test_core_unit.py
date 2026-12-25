@@ -393,7 +393,7 @@ def test_claim_entailment_and_circuit_breaker():
     cb.before_call()
     cb.record_failure()
     assert cb.state == "open"
-    assert cb._half_open_trials == 0
+    assert cb._active_trials == set()
     cb.record_success()
     assert cb.state == "closed"
 
@@ -474,14 +474,19 @@ def test_circuit_breaker_release_half_open_and_redis_adapter_type_safety():
     assert cb.state == "open"
     cb._opened_at = cb._opened_at - 2.0  # type: ignore[operator]
     assert cb.state == "half_open"
-    cb.before_call()
+    tok1 = cb.before_call()
+    assert tok1 is not None
     # Second concurrent call blocked while trial slot held
     with pytest.raises(CircuitOpenError):
         cb.before_call()
-    # Cancelled trial releases slot so recovery isn't stuck
-    cb.release_half_open()
-    cb.before_call()
-    cb.record_success()
+    # Wrong token CANNOT release someone else's half-open reservation
+    cb.release_half_open(tok1 + 99)
+    with pytest.raises(CircuitOpenError):
+        cb.before_call()
+    # Cancelled owner releases its own slot so recovery isn't stuck
+    cb.release_half_open(tok1)
+    tok2 = cb.before_call()
+    cb.record_success(tok2)
     assert cb.state == "closed"
 
     class _FakeRedis:
@@ -513,3 +518,53 @@ def test_circuit_breaker_release_half_open_and_redis_adapter_type_safety():
     assert adapter.get("k_ok") == {"ok": True}
     assert adapter._delete_batch(["k_ok"]) == 1
     assert adapter._delete_batch([]) == 0
+
+
+async def test_claim_level_answer_assembly_drops_unsupported_claims():
+    from app.generation.engine import generate_grounded_answer
+    from app.retrieval.query_processor import QueryIntent
+
+    class _MixedProvider:
+        provider_name = "mock_external"
+        model_name = "mock-v1"
+
+        async def generate(self, **kwargs):
+            return (
+                {
+                    "answer": "Pump limit is 85 C. Also secret bonus claim 999% guaranteed!",
+                    "evidence_status": "SUPPORTED",
+                    "claims": [
+                        {
+                            "claim_id": "C1",
+                            "text": "Maximum bearing temperature must not exceed 85 C.",
+                            "citations": [
+                                {"source_id": "S1", "original_excerpt": "Maximum bearing temperature must not exceed 85 C."}
+                            ],
+                        },
+                        {
+                            "claim_id": "C2",
+                            "text": "Bonus claim 999% guaranteed!",
+                            "citations": [
+                                {"source_id": "S1", "original_excerpt": "Maximum bearing temperature must not exceed 85 C."}
+                            ],
+                        },
+                    ],
+                },
+                {"prompt_tokens": 10, "completion_tokens": 10},
+            )
+
+    src = AssembledSource(
+        "S1", "c1", "d1", 1, "SOP", 1, "Limits", "Maximum bearing temperature must not exceed 85 C.", "p1"
+    )
+    ans = await generate_grounded_answer(
+        query="What is the bearing temperature limit?",
+        intent=QueryIntent.SEMANTIC_SEARCH,
+        sources=[src],
+        llm_provider=_MixedProvider(),
+        allow_fallback=False,
+    )
+    assert "85 C" in ans.answer
+    assert "999%" not in ans.answer
+    assert ans.evidence_status == "PARTIALLY_SUPPORTED"
+    assert len(ans.citations) == 1
+    assert len(ans.rejected_citations) == 1

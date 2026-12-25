@@ -1135,7 +1135,59 @@ async def _persist_answer(
     ret: Any,
     gen: Any,
     total_ms: float,
+    *,
+    session_id: str | None = None,
 ) -> QueryResponse:
+    # Final pre-delivery authorization revalidation (session, user, document ACL, and exact chunk revision).
+    await set_tenant_context(db, user.tenant_id)
+    if session_id:
+        live_sess = (
+            await db.execute(
+                select(AuthSession).where(
+                    AuthSession.id == session_id,
+                    AuthSession.tenant_id == user.tenant_id,
+                    AuthSession.user_id == user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        now_utc = datetime.now(UTC)
+        exp_utc = (
+            live_sess.expires_at
+            if (live_sess and live_sess.expires_at.tzinfo is not None)
+            else (live_sess.expires_at.replace(tzinfo=UTC) if live_sess else now_utc)
+        )
+        if live_sess is None or live_sess.revoked or exp_utc <= now_utc:
+            raise AuthenticationError("Session has been revoked or expired.", code="session_revoked")
+
+    live_user = (
+        await db.execute(
+            select(User).where(User.id == user.id, User.tenant_id == user.tenant_id, User.is_active.is_(True))
+        )
+    ).scalar_one_or_none()
+    if live_user is None:
+        raise AuthenticationError("User account is no longer active.", code="session_revoked")
+
+    auth_doc_ids = set(await resolve_authorized_document_ids(db, live_user, ready_only=True))
+    active_revs = await resolve_active_chunk_revisions(db, live_user.tenant_id, gen.citations)
+    answer_text = gen.answer
+    evidence_status = gen.evidence_status
+    valid_citations = list(gen.citations)
+    conflicting = list(gen.conflicting_evidence)
+    limitations = list(gen.limitations)
+    if valid_citations and any(
+        c.document_id not in auth_doc_ids
+        or (c.document_id, int(c.document_version), c.chunk_id) not in active_revs
+        for c in valid_citations
+    ):
+        answer_text = (
+            "Insufficient evidence: authorization for one or more cited documents changed while "
+            "generating this answer. Please retry your query."
+        )
+        evidence_status = "INSUFFICIENT_EVIDENCE"
+        valid_citations = []
+        conflicting = []
+        limitations = ["Answer discarded before release because source authorization or revision changed during generation."]
+
     if gen.rejected_citations:
         CITATION_FAILURES_TOTAL.inc(len(gen.rejected_citations))
     stage_ms = {**ret.stage_latencies_ms, "generation_ms": round(max(0.0, total_ms - ret.latency_ms), 3)}
@@ -1143,10 +1195,10 @@ async def _persist_answer(
         conversation_id=conv.id,
         tenant_id=user.tenant_id,
         role="assistant",
-        content=gen.answer,
-        evidence_status=gen.evidence_status,
-        conflicting_evidence_json=gen.conflicting_evidence,
-        limitations_json=gen.limitations,
+        content=answer_text,
+        evidence_status=evidence_status,
+        conflicting_evidence_json=conflicting,
+        limitations_json=limitations,
         retrieval_run_id=ret.retrieval_run_id,
         model_version=f"{gen.provider_name}:{gen.model_version}",
         token_usage_json=gen.token_usage,
@@ -1156,7 +1208,7 @@ async def _persist_answer(
     await db.flush()
 
     cit_responses: list[CitationResponse] = []
-    for c in gen.citations:
+    for c in valid_citations:
         db.add(
             Citation(
                 message_id=asst_msg.id,
@@ -1195,11 +1247,11 @@ async def _persist_answer(
         retrieval_run_id=ret.retrieval_run_id,
         query=payload.query,
         intent=ret.processed_query.intent.value,
-        answer=gen.answer,
-        evidence_status=gen.evidence_status,
+        answer=answer_text,
+        evidence_status=evidence_status,
         citations=cit_responses,
-        conflicting_evidence=gen.conflicting_evidence,
-        limitations=gen.limitations,
+        conflicting_evidence=conflicting,
+        limitations=limitations,
         model_version=f"{gen.provider_name}:{gen.model_version}",
         token_usage=gen.token_usage,
         latency_ms=total_ms,
@@ -1211,6 +1263,7 @@ async def _persist_answer(
 @api_router.post("/query", response_model=QueryResponse, tags=["Retrieval"])
 async def grounded_query(
     payload: QueryRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> QueryResponse:
@@ -1233,12 +1286,15 @@ async def grounded_query(
         conversation_history=history_turns,
     )
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    return await _persist_answer(db, user, conv, payload, ret, gen, total_ms)
+    return await _persist_answer(
+        db, user, conv, payload, ret, gen, total_ms, session_id=getattr(request.state, "session_id", None)
+    )
 
 
 @api_router.post("/query/stream", tags=["Retrieval"])
 async def grounded_query_stream(
     payload: QueryRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
@@ -1281,8 +1337,13 @@ async def grounded_query_stream(
 
             yield _sse_event("stage", {"stage": "validating_citations", "label": "Validating verbatim citations"})
             total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            result = await _persist_answer(db, user, conv, payload, ret, gen, total_ms)
+            result = await _persist_answer(
+                db, user, conv, payload, ret, gen, total_ms, session_id=getattr(request.state, "session_id", None)
+            )
             yield _sse_event("final", {"payload": result.model_dump()})
+        except AuthenticationError:
+            await db.rollback()
+            yield _sse_event("error", {"error": "Session is no longer valid. Please sign in again."})
         except Exception as exc:
             await db.rollback()
             _routes_logger.exception("SSE query stream failed: %s", exc)

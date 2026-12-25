@@ -348,17 +348,22 @@ class OpenAICompatibleLLM:
             "messages": messages,
         }
         breaker = get_circuit_breaker(f"llm:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
                 resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
-        except Exception:
-            breaker.record_failure()
+            parsed = json.loads(data["choices"][0]["message"]["content"])
+            if not isinstance(parsed, dict):
+                raise ExternalProviderError("OpenAI-compatible LLM returned non-object JSON payload.")
+        except asyncio.CancelledError:
+            breaker.release_half_open(token)
             raise
-        breaker.record_success()
-        parsed = json.loads(data["choices"][0]["message"]["content"])
+        except Exception:
+            breaker.record_failure(token)
+            raise
+        breaker.record_success(token)
         usage = data.get("usage") or {}
         return parsed, {
             "prompt_tokens": int(usage.get("prompt_tokens", 0)),
@@ -416,17 +421,22 @@ class AnthropicLLM:
             "messages": messages,
         }
         breaker = get_circuit_breaker(f"llm:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
                 resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
-        except Exception:
-            breaker.record_failure()
+            parsed = json.loads(data["content"][0]["text"])
+            if not isinstance(parsed, dict):
+                raise ExternalProviderError("Anthropic LLM returned non-object JSON payload.")
+        except asyncio.CancelledError:
+            breaker.release_half_open(token)
             raise
-        breaker.record_success()
-        parsed = json.loads(data["content"][0]["text"])
+        except Exception:
+            breaker.record_failure(token)
+            raise
+        breaker.record_success(token)
         usage = data.get("usage") or {}
         return parsed, {
             "prompt_tokens": int(usage.get("input_tokens", 0)),
@@ -457,7 +467,7 @@ class OllamaLLM:
         )
         prompt = f"{GENERATION_SYSTEM_PROMPT}\n\nEVIDENCE:\n{evidence}\n\nQUESTION:\n{query}"
         breaker = get_circuit_breaker(f"llm:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             async with httpx.AsyncClient(timeout=float(self.timeout)) as client:
                 resp = await client.post(
@@ -470,12 +480,12 @@ class OllamaLLM:
             if not isinstance(parsed, dict):
                 raise ExternalProviderError("Ollama returned non-object JSON payload.")
         except asyncio.CancelledError:
-            breaker.release_half_open()
+            breaker.release_half_open(token)
             raise
         except Exception:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise
-        breaker.record_success()
+        breaker.record_success(token)
         return parsed, {"prompt_tokens": estimate_tokens(prompt), "completion_tokens": estimate_tokens(str(parsed))}
 
 
@@ -550,8 +560,26 @@ async def generate_grounded_answer(
 
     if not isinstance(payload, dict):
         payload = {}
-    raw_cits_obj = payload.get("citations")
-    raw_citations = [c for c in raw_cits_obj if isinstance(c, dict)] if isinstance(raw_cits_obj, list) else []
+    raw_citations: list[dict[str, Any]] = []
+    used_claims_schema = False
+    claims_obj = payload.get("claims")
+    if isinstance(claims_obj, list):
+        used_claims_schema = True
+        for item in claims_obj:
+            if not isinstance(item, dict):
+                continue
+            ctext = str(item.get("text") or "").strip()
+            item_cits = item.get("citations")
+            if isinstance(item_cits, list):
+                for rc in item_cits:
+                    if isinstance(rc, dict):
+                        merged_rc = dict(rc)
+                        merged_rc.setdefault("claim", ctext)
+                        raw_citations.append(merged_rc)
+    else:
+        raw_cits_obj = payload.get("citations")
+        raw_citations = [c for c in raw_cits_obj if isinstance(c, dict)] if isinstance(raw_cits_obj, list) else []
+
     verified_citations, rejected = validate_citations(raw_citations, assembled)
 
     status = str(payload.get("evidence_status") or EvidenceStatus.PARTIALLY_SUPPORTED.value)
@@ -565,6 +593,20 @@ async def generate_grounded_answer(
         answer_text = (
             "Insufficient evidence: generated claims could not be verified verbatim against authorized source passages."
         )
+    elif verified_citations and (used_claims_schema or (rejected and actual_provider != "local_grounded")):
+        # Fail closed: assemble final answer strictly from individually validated claims only.
+        lines = ["Based on verified evidence from authorized source documents:"]
+        seen_claims: set[str] = set()
+        for vc in verified_citations:
+            ct = vc.claim_text.strip() or vc.original_excerpt.strip()
+            norm_ct = ct.casefold()
+            if norm_ct in seen_claims:
+                continue
+            seen_claims.add(norm_ct)
+            lines.append(f"- {ct} [{vc.source_id}]")
+        answer_text = "\n".join(lines)
+        if rejected and status == EvidenceStatus.SUPPORTED.value:
+            status = EvidenceStatus.PARTIALLY_SUPPORTED.value
     if conflicts and status == EvidenceStatus.SUPPORTED.value:
         status = EvidenceStatus.CONFLICTING_EVIDENCE.value
 

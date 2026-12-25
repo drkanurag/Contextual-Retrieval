@@ -88,12 +88,18 @@ async def execute_retrieval_pipeline(
     eff_k = cfg.retrieval_rrf_k if rrf_k is None else rrf_k
 
     cache = get_cache(cfg.cache_backend, cfg.redis_url, cfg.cache_default_ttl_seconds)
-    embedder = get_embedding_provider(cfg)
+    is_bm25_only = mode in ("bm25", "contextual_bm25")
+    embedder = None if is_bm25_only else get_embedding_provider(cfg)
+    index_identity = (
+        f"bm25_only:{cfg.index_generation}"
+        if embedder is None
+        else f"{embedder.provider_name}:{embedder.model_name}:{embedder.dimension}:{cfg.index_generation}"
+    )
     cache_key = build_cache_key(
         namespace="ret",
         tenant_id=user.tenant_id,
         permission_version=perm_version,
-        index_version=f"{embedder.provider_name}:{embedder.model_name}:{embedder.dimension}:{cfg.index_generation}",
+        index_version=index_identity,
         prompt_version=f"{cfg.contextualizer_prompt_version}:{cfg.reranker_provider}:{cfg.reranker_model_name}",
         payload={
             "q": pq.effective_query,
@@ -108,6 +114,9 @@ async def execute_retrieval_pipeline(
         },
     )
     cached_hits = await asyncio.to_thread(cache.get, cache_key)
+    if cached_hits is not None and (not isinstance(cached_hits, list) or not all(isinstance(h, dict) for h in cached_hits)):
+        await asyncio.to_thread(cache.delete, cache_key)
+        cached_hits = None
     if cached_hits is not None:
         # Defense-in-depth: revalidate document, active revision, chunk identity and generation.
         cached_chunk_ids = [str(h.get("chunk_id", "")) for h in cached_hits if h.get("chunk_id")]
@@ -202,6 +211,8 @@ async def execute_retrieval_pipeline(
         pg_hits = []
         stage_ms: dict[str, float] = {}
         if use_dense:
+            if embedder is None:
+                embedder = get_embedding_provider(cfg)
             q_vec = await asyncio.to_thread(embedder.embed_query, pq.effective_query)
             t_pg = time.perf_counter()
             pg_hits = await search_pgvector(
