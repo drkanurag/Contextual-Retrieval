@@ -115,7 +115,12 @@ export default function AdminPage() {
           <button onClick={runSql} className="btn-primary text-xs">Execute Deterministic Query</button>
         </div>
         {sqlResult && (
-          <pre className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)] text-[11px] font-mono overflow-x-auto">
+          <pre
+            className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)] text-[11px] font-mono overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+            tabIndex={0}
+            role="region"
+            aria-label="Administrative SQL result"
+          >
             {JSON.stringify(sqlResult, null, 2)}
           </pre>
         )}
@@ -123,8 +128,14 @@ export default function AdminPage() {
 
       <section className="card p-5 space-y-3">
         <h2 className="text-sm font-semibold">Audit Trail (Recent 50 Events)</h2>
-        <div className="overflow-x-auto">
+        <div
+          className="overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+          tabIndex={0}
+          role="region"
+          aria-label="Audit trail table"
+        >
           <table className="w-full text-xs text-left">
+            <caption className="sr-only">Recent administrative audit trail</caption>
             <thead className="text-[var(--text-muted)] border-b border-[var(--border)]">
               <tr>
                 <th className="py-2 pr-3">Action</th>

@@ -63,6 +63,26 @@ class GeneratedAnswer:
     rejected_citations: list[str] = field(default_factory=list)
 
 
+def assemble_verified_answer(verified_citations: list[VerifiedCitation]) -> tuple[str, str]:
+    """Assemble an answer only from individually validated claim/citation pairs."""
+    grouped: dict[str, set[str]] = {}
+    for citation in verified_citations:
+        claim = citation.claim_text.strip()
+        if not claim:
+            continue
+        grouped.setdefault(claim, set()).add(citation.source_id)
+    if not grouped:
+        return (
+            "Insufficient evidence to answer this query.",
+            EvidenceStatus.INSUFFICIENT_EVIDENCE.value,
+        )
+    lines = [
+        f"- {claim} {' '.join(f'[{source_id}]' for source_id in sorted(source_ids))}"
+        for claim, source_ids in grouped.items()
+    ]
+    return "\n".join(lines), EvidenceStatus.SUPPORTED.value
+
+
 class LLMProvider(Protocol):
     provider_name: str
     model_name: str
@@ -561,20 +581,21 @@ async def generate_grounded_answer(
     if not isinstance(payload, dict):
         payload = {}
     raw_citations: list[dict[str, Any]] = []
-    used_claims_schema = False
     claims_obj = payload.get("claims")
     if isinstance(claims_obj, list):
-        used_claims_schema = True
         for item in claims_obj:
             if not isinstance(item, dict):
                 continue
             ctext = str(item.get("text") or "").strip()
+            if not ctext:
+                continue
             item_cits = item.get("citations")
             if isinstance(item_cits, list):
                 for rc in item_cits:
                     if isinstance(rc, dict):
                         merged_rc = dict(rc)
-                        merged_rc.setdefault("claim", ctext)
+                        # The enclosing claim is authoritative; nested claim fields cannot override it.
+                        merged_rc["claim"] = ctext
                         raw_citations.append(merged_rc)
     else:
         raw_cits_obj = payload.get("citations")
@@ -582,36 +603,17 @@ async def generate_grounded_answer(
 
     verified_citations, rejected = validate_citations(raw_citations, assembled)
 
-    status = str(payload.get("evidence_status") or EvidenceStatus.PARTIALLY_SUPPORTED.value)
-    valid_statuses = {s.value for s in EvidenceStatus}
-    if status not in valid_statuses:
+    answer_text, derived_status = assemble_verified_answer(verified_citations)
+    status = derived_status
+    if verified_citations and rejected:
         status = EvidenceStatus.PARTIALLY_SUPPORTED.value
-
-    answer_text = str(payload.get("answer") or "Insufficient evidence to answer the query.")
-    if not verified_citations and status in (EvidenceStatus.SUPPORTED.value, EvidenceStatus.PARTIALLY_SUPPORTED.value):
-        status = EvidenceStatus.INSUFFICIENT_EVIDENCE.value
-        answer_text = (
-            "Insufficient evidence: generated claims could not be verified verbatim against authorized source passages."
-        )
-    elif verified_citations and (used_claims_schema or (rejected and actual_provider != "local_grounded")):
-        # Fail closed: assemble final answer strictly from individually validated claims only.
-        lines = ["Based on verified evidence from authorized source documents:"]
-        seen_claims: set[str] = set()
-        for vc in verified_citations:
-            ct = vc.claim_text.strip() or vc.original_excerpt.strip()
-            norm_ct = ct.casefold()
-            if norm_ct in seen_claims:
-                continue
-            seen_claims.add(norm_ct)
-            lines.append(f"- {ct} [{vc.source_id}]")
-        answer_text = "\n".join(lines)
-        if rejected and status == EvidenceStatus.SUPPORTED.value:
-            status = EvidenceStatus.PARTIALLY_SUPPORTED.value
-    if conflicts and status == EvidenceStatus.SUPPORTED.value:
+    if verified_citations and conflicts:
         status = EvidenceStatus.CONFLICTING_EVIDENCE.value
 
-    merged_conflicts = list(dict.fromkeys([*conflicts, *(str(c) for c in (payload.get("conflicting_evidence") or []))]))
-    limitations = [str(x) for x in (payload.get("limitations") or [])]
+    # Provider-supplied conflicting evidence and limitations are not authoritative:
+    # they may contain document-derived claims and cannot widen evidence provenance.
+    merged_conflicts = list(dict.fromkeys(conflicts))
+    limitations: list[str] = []
     if rejected:
         limitations.append(f"{len(rejected)} unverified citation(s) were rejected by exact excerpt validation.")
     if used_fallback:

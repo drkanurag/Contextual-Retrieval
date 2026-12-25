@@ -42,6 +42,7 @@
   body {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
   }
   :focus-visible {
     outline: 2px solid var(--accent);

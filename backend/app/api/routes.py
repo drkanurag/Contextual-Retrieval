@@ -1167,18 +1167,45 @@ async def _persist_answer(
     if live_user is None:
         raise AuthenticationError("User account is no longer active.", code="session_revoked")
 
+    live_conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conv.id,
+                Conversation.tenant_id == live_user.tenant_id,
+                Conversation.user_id == live_user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if live_conv is None:
+        raise AuthorizationError("Conversation access changed while generating the answer.", code="conversation_changed")
+
     auth_doc_ids = set(await resolve_authorized_document_ids(db, live_user, ready_only=True))
-    active_revs = await resolve_active_chunk_revisions(db, live_user.tenant_id, gen.citations)
+    provenance_citations = list(gen.citations)
+    for src in getattr(ret, "sources", []) or []:
+        if getattr(src, "document_id", None):
+            provenance_citations.append(src)
+    active_revs = await resolve_active_chunk_revisions(db, live_user.tenant_id, provenance_citations)
     answer_text = gen.answer
     evidence_status = gen.evidence_status
     valid_citations = list(gen.citations)
     conflicting = list(gen.conflicting_evidence)
     limitations = list(gen.limitations)
-    if valid_citations and any(
+    unauthorized_citation = valid_citations and any(
         c.document_id not in auth_doc_ids
         or (c.document_id, int(c.document_version), c.chunk_id) not in active_revs
         for c in valid_citations
-    ):
+    )
+    unauthorized_source = any(
+        getattr(src, "document_id", None) not in auth_doc_ids
+        or (
+            getattr(src, "document_id", None),
+            int(getattr(src, "document_version", 0)),
+            getattr(src, "chunk_id", None),
+        ) not in active_revs
+        for src in getattr(ret, "sources", []) or []
+        if getattr(src, "document_id", None)
+    )
+    if unauthorized_citation or unauthorized_source:
         answer_text = (
             "Insufficient evidence: authorization for one or more cited documents changed while "
             "generating this answer. Please retry your query."

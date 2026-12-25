@@ -69,13 +69,19 @@ export default function FeedbackPage() {
         <button type="submit" className="btn-primary text-xs">Submit Feedback</button>
       </form>
 
-      <div className="card overflow-x-auto">
+      <div
+        className="card overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+        tabIndex={0}
+        role="region"
+        aria-label="Submitted feedback table"
+      >
         {isLoading ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">Loading feedback…</div>
         ) : rows.length === 0 ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">No feedback submitted yet.</div>
         ) : (
           <table className="w-full text-xs text-left">
+            <caption className="sr-only">Submitted feedback entries</caption>
             <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] uppercase">
               <tr>
                 <th className="px-4 py-3">Rating</th>

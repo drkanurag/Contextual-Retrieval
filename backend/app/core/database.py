@@ -119,6 +119,40 @@ async def create_all_tables() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "sqlite":
+            await conn.run_sync(_add_sqlite_compatibility_columns)
+
+
+def _add_sqlite_compatibility_columns(sync_conn) -> None:
+    """Add columns introduced after older local databases were created."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    table_columns = {
+        table: {column["name"] for column in inspector.get_columns(table)}
+        for table in ("embeddings", "document_versions", "ingestion_jobs", "outbox_events")
+        if table in inspector.get_table_names()
+    }
+    additions = {
+        "embeddings": [
+            ("provider", "VARCHAR(64) NOT NULL DEFAULT 'unknown'"),
+            ("index_generation", "VARCHAR(64) NOT NULL DEFAULT 'v1'"),
+        ],
+        "document_versions": [
+            ("index_generation", "VARCHAR(64) NOT NULL DEFAULT 'v1'"),
+        ],
+        "ingestion_jobs": [
+            ("ownership_token", "VARCHAR(36)"),
+        ],
+        "outbox_events": [
+            ("ownership_token", "VARCHAR(36)"),
+            ("lease_expires_at", "DATETIME"),
+        ],
+    }
+    for table, columns in additions.items():
+        for name, ddl in columns:
+            if name not in table_columns.get(table, set()):
+                sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
 
 
 async def check_db_health() -> tuple[bool, str]:

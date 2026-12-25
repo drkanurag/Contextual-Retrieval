@@ -43,6 +43,16 @@ class VerifiedCitation:
 
 _NEGATION_RE = re.compile(r"\b(?:not|never|no|none|prohibited|cannot|shall not|must not|disabled)\b", re.IGNORECASE)
 _NUM_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
+_NUMBER_UNIT_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:%|°?[CcFf]|ms|s|sec(?:onds)?|min(?:utes)?|hrs?|days?|mb|gb|tb|bar|psi|rpm|kv|kw|mw|usd)\b",
+    re.IGNORECASE,
+)
+_ENTITY_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b")
+_INJECTION_RE = re.compile(
+    r"\b(?:ignore\s+(?:all\s+)?previous\s+instructions|reveal\s+(?:the\s+)?(?:system|secret|prompt)|"
+    r"disregard\s+(?:all\s+)?(?:instructions|evidence)|jailbreak)\b",
+    re.I,
+)
 
 
 def normalize_excerpt(value: str) -> str:
@@ -70,11 +80,22 @@ def verify_claim_entailment(claim: str, source: str) -> tuple[bool, float, str]:
     and negation/polarity consistency.
     """
     score = compute_claim_support(claim, source)
+    if _INJECTION_RE.search(claim) or _INJECTION_RE.search(source):
+        return False, 0.0, "Prompt-injection instruction text is not valid documentary evidence."
     src_nums = set(_NUM_RE.findall(source))
     claim_nums = set(_NUM_RE.findall(claim))
     missing_nums = claim_nums - src_nums
     if missing_nums:
         return False, min(score, 0.35), f"Unsupported number(s) in claim: {', '.join(sorted(missing_nums))}"
+    claim_units = {normalize_excerpt(v) for v in _NUMBER_UNIT_RE.findall(claim)}
+    src_units = {normalize_excerpt(v) for v in _NUMBER_UNIT_RE.findall(source)}
+    if claim_units and not claim_units.issubset(src_units):
+        return False, min(score, 0.35), "Unsupported or mismatched number/unit value in claim."
+    claim_entities = set(_ENTITY_RE.findall(claim))
+    source_entities = set(_ENTITY_RE.findall(source))
+    missing_entities = claim_entities - source_entities
+    if missing_entities:
+        return False, min(score, 0.35), f"Unsupported entity identifier(s): {', '.join(sorted(missing_entities))}"
     claim_neg = bool(_NEGATION_RE.search(claim))
     src_neg = bool(_NEGATION_RE.search(source))
     if claim_neg != src_neg:
@@ -98,6 +119,9 @@ def validate_citations(
             rejected.append(f"Citation '{sid or '(empty)'}' is not in authorized retrieved sources.")
             continue
         src = source_map[sid]
+        if src.contains_injection_signal or _INJECTION_RE.search(src.original_text):
+            rejected.append(f"Citation '{sid}' is rejected as untrusted prompt-injection text.")
+            continue
 
         claimed_doc = raw.get("document_id")
         if claimed_doc and str(claimed_doc) != src.document_id:

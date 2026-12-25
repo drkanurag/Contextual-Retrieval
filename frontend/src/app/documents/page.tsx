@@ -189,13 +189,19 @@ export default function DocumentsPage() {
       </div>
 
       {/* Table */}
-      <div className="card overflow-x-auto">
+      <div
+        className="card overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+        tabIndex={0}
+        role="region"
+        aria-label="Authorized documents table"
+      >
         {isLoading ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">Loading documents…</div>
         ) : !data?.items.length ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">No authorized documents found.</div>
         ) : (
           <table className="w-full text-sm text-left">
+            <caption className="sr-only">Authorized documents and ingestion status</caption>
             <thead className="bg-[var(--surface-subtle)] text-xs text-[var(--text-muted)] uppercase">
               <tr>
                 <th className="px-4 py-3">Document</th>

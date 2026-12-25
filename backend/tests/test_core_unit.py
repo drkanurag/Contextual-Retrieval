@@ -520,6 +520,20 @@ def test_circuit_breaker_release_half_open_and_redis_adapter_type_safety():
     assert adapter._delete_batch([]) == 0
 
 
+def test_circuit_breaker_rejects_stale_completion():
+    cb = CircuitBreaker(failure_threshold=1, recovery_timeout_seconds=1.0)
+    cb.record_failure()
+    cb._opened_at = cb._opened_at - 2.0  # deterministic recovery threshold
+    old_token = cb.before_call()
+    assert old_token is not None
+    cb.record_success(old_token)
+    assert cb.state == "closed"
+    stale_token = old_token
+    cb.record_success(stale_token)
+    assert cb.state == "closed"
+    assert stale_token not in cb._active_requests
+
+
 async def test_claim_level_answer_assembly_drops_unsupported_claims():
     from app.generation.engine import generate_grounded_answer
     from app.retrieval.query_processor import QueryIntent
@@ -538,7 +552,11 @@ async def test_claim_level_answer_assembly_drops_unsupported_claims():
                             "claim_id": "C1",
                             "text": "Maximum bearing temperature must not exceed 85 C.",
                             "citations": [
-                                {"source_id": "S1", "original_excerpt": "Maximum bearing temperature must not exceed 85 C."}
+                                {
+                                    "source_id": "S1",
+                                    "original_excerpt": "Maximum bearing temperature must not exceed 85 C.",
+                                    "claim": "This nested claim must not override the enclosing claim.",
+                                }
                             ],
                         },
                         {

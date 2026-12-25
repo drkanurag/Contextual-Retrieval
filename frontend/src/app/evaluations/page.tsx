@@ -118,8 +118,14 @@ export default function EvaluationsPage() {
             <EvaluationChart data={exps} />
           </div>
 
-          <div className="card overflow-x-auto">
+          <div
+            className="card overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+            tabIndex={0}
+            role="region"
+            aria-label="Evaluation experiment results"
+          >
             <table className="w-full text-xs text-left">
+              <caption className="sr-only">Evaluation experiment metrics</caption>
               <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] uppercase">
                 <tr>
                   <th className="px-4 py-3">Exp</th>

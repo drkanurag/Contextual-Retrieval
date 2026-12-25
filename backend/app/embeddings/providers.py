@@ -143,18 +143,19 @@ class OpenAICompatibleEmbeddingProvider:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         payload = {"model": self.model_name, "input": list(documents)}
         breaker = get_circuit_breaker(f"emb:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             with httpx.Client(timeout=30.0) as client:
                 resp = client.post(f"{self.base_url}/embeddings", headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+            vectors = [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
+            validated = validate_vectors(vectors, self.dimension)
         except Exception as exc:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise ExternalProviderError(f"OpenAI-compatible embedding call failed: {type(exc).__name__}") from exc
-        breaker.record_success()
-        vectors = [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
-        return validate_vectors(vectors, self.dimension)
+        breaker.record_success(token)
+        return validated
 
     def embed_query(self, query: str) -> list[float]:
         return self.embed_documents([query])[0]
@@ -183,18 +184,19 @@ class JinaEmbeddingProvider:
             "input": list(texts),
         }
         breaker = get_circuit_breaker(f"emb:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             with httpx.Client(timeout=30.0) as client:
                 resp = client.post("https://api.jina.ai/v1/embeddings", headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+            vectors = [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
+            validated = validate_vectors(vectors, self.dimension)
         except Exception as exc:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise ExternalProviderError(f"Jina embedding call failed: {type(exc).__name__}") from exc
-        breaker.record_success()
-        vectors = [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
-        return validate_vectors(vectors, self.dimension)
+        breaker.record_success(token)
+        return validated
 
     def embed_documents(self, documents: Sequence[str]) -> list[list[float]]:
         return self._call(documents, task="retrieval.passage")
@@ -255,7 +257,7 @@ class VoyageContextualEmbeddingAdapter:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         payload = {"inputs": [list(ordered_chunks)], "model": self.model_name, "input_type": "document"}
         breaker = get_circuit_breaker(f"emb:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             with httpx.Client(timeout=45.0) as client:
                 resp = client.post(
@@ -263,13 +265,14 @@ class VoyageContextualEmbeddingAdapter:
                 )
                 resp.raise_for_status()
                 data = resp.json()
+            doc_embeddings = data["data"][0]["data"]
+            vectors = [item["embedding"] for item in sorted(doc_embeddings, key=lambda x: x["index"])]
+            validated = validate_vectors(vectors, self.dimension)
         except Exception as exc:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise ExternalProviderError(f"Voyage contextual embedding call failed: {type(exc).__name__}") from exc
-        breaker.record_success()
-        doc_embeddings = data["data"][0]["data"]
-        vectors = [item["embedding"] for item in sorted(doc_embeddings, key=lambda x: x["index"])]
-        return validate_vectors(vectors, self.dimension)
+        breaker.record_success(token)
+        return validated
 
     def embed_documents(self, documents: Sequence[str]) -> list[list[float]]:
         return self.embed_document_chunks(documents)
@@ -278,7 +281,7 @@ class VoyageContextualEmbeddingAdapter:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         payload = {"inputs": [[query]], "model": self.model_name, "input_type": "query"}
         breaker = get_circuit_breaker(f"emb:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             with httpx.Client(timeout=30.0) as client:
                 resp = client.post(
@@ -286,12 +289,13 @@ class VoyageContextualEmbeddingAdapter:
                 )
                 resp.raise_for_status()
                 data = resp.json()
+            vec = data["data"][0]["data"][0]["embedding"]
+            validated = validate_vectors([vec], self.dimension)[0]
         except Exception as exc:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise ExternalProviderError(f"Voyage query embedding call failed: {type(exc).__name__}") from exc
-        breaker.record_success()
-        vec = data["data"][0]["data"][0]["embedding"]
-        return validate_vectors([vec], self.dimension)[0]
+        breaker.record_success(token)
+        return validated
 
 
 SUPPORTED_EMBEDDING_PROVIDERS = {

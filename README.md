@@ -105,7 +105,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev,parsers]"
 ### 2. Frontend
 ```powershell
 cd frontend
-npm install --legacy-peer-deps
+npm ci
 npm run dev
 ```
 Open `http://localhost:3000`.
@@ -152,7 +152,7 @@ See [`research/benchmarks/BENCHMARK_REPORT.md`](research/benchmarks/BENCHMARK_RE
 ## Key Security & Production Notes
 - **Pre-retrieval authorization:** Tenant & document permissions are checked *before* dense/BM25 retrieval, KG traversal, and caching.
 - **Cache invalidation:** Tenant `permission_version` is embedded in every cache key and bumped on uploads, permission changes, reindexes, and deletes.
-- **Known dependency advisory:** `frontend/package.json` currently targets `next@15.1.3`; `npm install` flagged `CVE-2025-66478` requiring upgrade to a patched Next.js release prior to public internet exposure. See [`SECURITY.md`](SECURITY.md).
+- **Dependency audit:** Production and development npm audits are currently clean after upgrading Vitest and retaining the pinned Next.js/PostCSS versions. Python advisories must be evaluated in each supported optional-dependency environment rather than from an unrelated global interpreter.
 - **Industrial module:** Optional read-only allowlisted SQL analytics (`industrial_assets`, `industrial_alarm_events`, `maintenance_records`) provide exact counts/timelines rather than LLM-estimated KPIs. Human review is required for any diagnostic output.
 
 ---

@@ -10,6 +10,11 @@ Status labels:
 | Area | Requirement | Status | Evidence / Notes |
 | :--- | :--- | :--- | :--- |
 | CI & Deps | Frontend `npm ci` (no `--legacy-peer-deps`, no fallback) | `IMPLEMENTED_AND_VERIFIED` | Regenerated lockfile, deduped `picomatch@4.0.7`, `npm ci` exit 0 |
+| CI & Deps | Full development-inclusive npm audit and Vitest upgrade | `IMPLEMENTED_AND_VERIFIED` | `npm audit` reports 0 vulnerabilities; Vitest 5.1.2 unit tests pass |
+| Frontend | Horizontally scrollable regions keyboard-focusable and captioned | `IMPLEMENTED_AND_VERIFIED` | Landing, documents, feedback, evaluations, admin, document versions, and pipeline tables are focusable; Playwright 10/10 passes |
+| Grounding | Individual claim validation; enclosing claim is authoritative | `IMPLEMENTED_AND_VERIFIED` | Generated raw answer text is not released; verified claims are assembled with source IDs; regression-tested |
+| Resilience | Circuit-breaker request ownership and epoch isolation | `IMPLEMENTED_AND_VERIFIED` | Provider tokens used for success/failure/cancellation; stale completions are rejected |
+| Benchmarks | Reproducible local reference A-H benchmark | `IMPLEMENTED_AND_VERIFIED` | Runner generated machine-readable JSON and Markdown reports from the bundled synthetic corpus |
 | Security | Patch Next.js `CVE-2025-66478` & PostCSS | `IMPLEMENTED_AND_VERIFIED` | Upgraded to `next@15.5.31` + `postcss@^8.5.23`; `npm audit --omit=dev` = 0 vulns |
 | Security | Python dependency audit & upgrade | `IMPLEMENTED_AND_VERIFIED` | Upgraded `pypdf@7.4.2`, `pytest@9.2.0`; 107 → 1 remaining (`pillow` CVE, no upstream fix yet) |
 | Security | Strict `assert_production_safe()` fail-closed validator | `IMPLEMENTED_AND_VERIFIED` | Unit-tested in `test_core_unit.py` |

@@ -62,13 +62,19 @@ export default function PipelinePage() {
         </button>
       </div>
 
-      <section className="card overflow-x-auto">
+      <section
+        className="card overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+        tabIndex={0}
+        role="region"
+        aria-label="Ingestion jobs table"
+      >
         {isLoading ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">Loading jobs…</div>
         ) : jobs.length === 0 ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">No authorized ingestion jobs recorded.</div>
         ) : (
           <table className="w-full text-xs text-left">
+            <caption className="sr-only">Authorized ingestion jobs and stage progress</caption>
             <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] uppercase">
               <tr>
                 <th className="px-4 py-3">Job / Document</th>

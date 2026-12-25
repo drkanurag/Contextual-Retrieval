@@ -232,18 +232,21 @@ class OpenAICompatibleContextualizer:
             ],
         }
         breaker = get_circuit_breaker(f"ctx:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
-        except Exception:
-            breaker.record_failure()
+            raw_content = data["choices"][0]["message"]["content"]
+            parsed = ContextualJSON.model_validate(json.loads(raw_content))
+            breaker.record_success(token)
+        except asyncio.CancelledError:
+            breaker.release_half_open(token)
             raise
-        breaker.record_success()
-        raw_content = data["choices"][0]["message"]["content"]
-        parsed = ContextualJSON.model_validate(json.loads(raw_content))
+        except Exception:
+            breaker.record_failure(token)
+            raise
         usage = data.get("usage") or {}
         toks = {
             "prompt_tokens": int(usage.get("prompt_tokens", 0)),
@@ -294,18 +297,21 @@ class AnthropicContextualizer:
             "messages": [{"role": "user", "content": user_msg}],
         }
         breaker = get_circuit_breaker(f"ctx:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
-        except Exception:
-            breaker.record_failure()
+            text_out = data["content"][0]["text"]
+            parsed = ContextualJSON.model_validate(json.loads(text_out))
+            breaker.record_success(token)
+        except asyncio.CancelledError:
+            breaker.release_half_open(token)
             raise
-        breaker.record_success()
-        text_out = data["content"][0]["text"]
-        parsed = ContextualJSON.model_validate(json.loads(text_out))
+        except Exception:
+            breaker.record_failure(token)
+            raise
         usage = data.get("usage") or {}
         toks = {
             "prompt_tokens": int(usage.get("input_tokens", 0)),
@@ -342,7 +348,7 @@ class OllamaContextualizer:
             f"CHUNK:\n{chunk_text}\n"
         )
         breaker = get_circuit_breaker(f"ctx:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
@@ -351,11 +357,14 @@ class OllamaContextualizer:
                 )
                 resp.raise_for_status()
                 data = resp.json()
-        except Exception:
-            breaker.record_failure()
+            parsed = ContextualJSON.model_validate(json.loads(data["response"]))
+            breaker.record_success(token)
+        except asyncio.CancelledError:
+            breaker.release_half_open(token)
             raise
-        breaker.record_success()
-        parsed = ContextualJSON.model_validate(json.loads(data["response"]))
+        except Exception:
+            breaker.record_failure(token)
+            raise
         return (
             parsed,
             {"prompt_tokens": estimate_tokens(prompt), "completion_tokens": estimate_tokens(parsed.contextual_summary)},

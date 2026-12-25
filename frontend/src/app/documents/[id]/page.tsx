@@ -54,8 +54,14 @@ export default function DocumentPreviewPage() {
       {/* Version History */}
       <section className="card p-5 space-y-3">
         <h2 className="text-sm font-semibold">Version History & Provenance</h2>
-        <div className="overflow-x-auto">
+        <div
+          className="overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+          tabIndex={0}
+          role="region"
+          aria-label="Document version history table"
+        >
           <table className="w-full text-xs text-left">
+            <caption className="sr-only">Document version history and provenance</caption>
             <thead className="text-[var(--text-muted)] border-b border-[var(--border)]">
               <tr>
                 <th className="py-2 pr-4">Version</th>

@@ -10,9 +10,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from app import models  # noqa: F401
 from app.config.settings import get_settings
-from app.core.database import Base
 
 config = context.config
 if config.config_file_name is not None:
@@ -20,7 +18,7 @@ if config.config_file_name is not None:
 
 settings = get_settings()
 config.set_main_option("sqlalchemy.url", settings.database_url)
-target_metadata = Base.metadata
+target_metadata = None
 
 
 def run_migrations_offline() -> None:

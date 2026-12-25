@@ -138,19 +138,19 @@ class CohereRerankerAdapter:
             "top_n": len(inputs),
         }
         breaker = get_circuit_breaker(f"rr:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             with httpx.Client(timeout=15.0) as client:
                 resp = client.post("https://api.cohere.com/v2/rerank", headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+            scores = [0.0] * len(inputs)
+            for item in data.get("results", []):
+                scores[int(item["index"])] = float(item["relevance_score"])
         except Exception:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise
-        breaker.record_success()
-        scores = [0.0] * len(inputs)
-        for item in data.get("results", []):
-            scores[int(item["index"])] = float(item["relevance_score"])
+        breaker.record_success(token)
         return scores
 
 
@@ -174,19 +174,19 @@ class VoyageRerankerAdapter:
             "top_k": len(inputs),
         }
         breaker = get_circuit_breaker(f"rr:{self.provider_name}:{self.model_name}")
-        breaker.before_call()
+        token = breaker.before_call()
         try:
             with httpx.Client(timeout=15.0) as client:
                 resp = client.post("https://api.voyageai.com/v1/rerank", headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+            scores = [0.0] * len(inputs)
+            for item in data.get("data", []):
+                scores[int(item["index"])] = float(item["relevance_score"])
         except Exception:
-            breaker.record_failure()
+            breaker.record_failure(token)
             raise
-        breaker.record_success()
-        scores = [0.0] * len(inputs)
-        for item in data.get("data", []):
-            scores[int(item["index"])] = float(item["relevance_score"])
+        breaker.record_success(token)
         return scores
 
 

@@ -21,7 +21,7 @@ def upgrade() -> None:
         "ingestion_jobs": [Column("ownership_token", String(36))],
         "outbox_events": [Column("ownership_token", String(36)), Column("lease_expires_at", DateTime(timezone=True))],
         "document_versions": [Column("index_generation", String(64), nullable=False, server_default="v1")],
-        "embeddings": [Column("provider", String(64), nullable=False, server_default="local_hashed"),
+        "embeddings": [Column("provider", String(64), nullable=False, server_default="unknown"),
                        Column("index_generation", String(64), nullable=False, server_default="v1")],
     }
     for table, columns in additions.items():

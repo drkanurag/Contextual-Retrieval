@@ -115,7 +115,7 @@ class RedisCacheAdapter:
         if raw is None:
             self._misses += 1
             return None
-        if not isinstance(raw, (str, bytes, bytearray)):
+        if not isinstance(raw, str | bytes | bytearray):
             raise TypeError(f"Unexpected Redis GET response type: {type(raw).__name__}")
         try:
             value = json.loads(raw)
